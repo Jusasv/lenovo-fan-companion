@@ -671,7 +671,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.2",
+                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.3",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -1244,6 +1244,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     ShowWindow(window, show);
+    sync_telemetry_timer();
     if (smokeTest && !SetTimer(window, SmokeTimer, 150, nullptr)) {
         DestroyWindow(window);
         if (appIcon) DestroyIcon(appIcon);

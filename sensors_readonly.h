@@ -290,8 +290,9 @@ inline GpuPowerState nvidia_gpu_power_state() {
     return state;
 }
 
-// Strictly scoped to verified Y700 80NV / CDCN54WW \_TZ.TZ00 (TZ01 is a ~4.5 C stub).
-inline std::optional<double> read_y700_acpi_tz00() {
+// Strictly scoped to verified Y700 80NV / CDCN54WW TZ00 (TZ01 is a ~4.5 C stub).
+inline std::optional<double> query_tz00_wmi(const wchar_t* nsName, const wchar_t* wql,
+                                            const wchar_t* nameProp, const wchar_t* tempProp, long timeoutMs) {
     using namespace sensor_detail;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(initialized)) return std::nullopt;
@@ -302,7 +303,7 @@ inline std::optional<double> read_y700_acpi_tz00() {
     HRESULT result = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator,
         reinterpret_cast<void**>(&locator));
     if (SUCCEEDED(result)) {
-        BSTR ns = SysAllocString(L"ROOT\\CIMV2");
+        BSTR ns = SysAllocString(nsName);
         if (!ns) result = E_OUTOFMEMORY;
         else {
             result = locator->ConnectServer(ns, nullptr, nullptr, nullptr, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
@@ -314,7 +315,7 @@ inline std::optional<double> read_y700_acpi_tz00() {
         nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
     if (SUCCEEDED(result)) {
         BSTR language = SysAllocString(L"WQL");
-        BSTR query = SysAllocString(L"SELECT Name, HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation");
+        BSTR query = SysAllocString(wql);
         if (!language || !query) result = E_OUTOFMEMORY;
         else result = services->ExecQuery(language, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
             nullptr, &rows);
@@ -325,17 +326,18 @@ inline std::optional<double> read_y700_acpi_tz00() {
         for (unsigned index = 0; index < 32; ++index) {
             IWbemClassObject* row = nullptr;
             ULONG count = 0;
-            result = rows->Next(500, 1, &row, &count);
+            result = rows->Next(timeoutMs, 1, &row, &count);
             if (FAILED(result) || !count) break;
-            if (variant_string(row, L"Name") == L"\\_TZ.TZ00") {
+            std::wstring name = variant_string(row, nameProp);
+            for (auto& ch : name) ch = static_cast<wchar_t>(std::towlower(ch));
+            if (name.find(L"tz00") != std::wstring::npos) {
                 VARIANT value, num;
                 VariantInit(&value);
                 VariantInit(&num);
-                if (SUCCEEDED(row->Get(L"HighPrecisionTemperature", 0, &value, nullptr, nullptr)) &&
+                if (SUCCEEDED(row->Get(tempProp, 0, &value, nullptr, nullptr)) &&
                     value.vt != VT_EMPTY && value.vt != VT_NULL &&
-                    SUCCEEDED(VariantChangeType(&num, &value, 0, VT_UI4))) {
-                    const double c = static_cast<double>(num.ulVal) / 10.0 - 273.15;
-                    reading = temperature(c);
+                    SUCCEEDED(VariantChangeType(&num, &value, 0, VT_R8))) {
+                    reading = temperature(num.dblVal / 10.0 - 273.15);
                 }
                 VariantClear(&num);
                 VariantClear(&value);
@@ -350,6 +352,19 @@ inline std::optional<double> read_y700_acpi_tz00() {
     if (locator) locator->Release();
     CoUninitialize();
     return reading;
+}
+
+inline std::optional<double> read_y700_acpi_tz00() {
+    if (const auto acpi = query_tz00_wmi(
+            L"ROOT\\WMI",
+            L"SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
+            L"InstanceName", L"CurrentTemperature", 2000)) {
+        return acpi;
+    }
+    return query_tz00_wmi(
+        L"ROOT\\CIMV2",
+        L"SELECT Name, HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
+        L"Name", L"HighPrecisionTemperature", 2500);
 }
 
 inline SensorResult read_readonly_sensors(bool allowGpuWake = false, bool allowY700Tz00 = false) {
