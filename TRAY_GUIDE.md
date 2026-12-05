@@ -1,11 +1,13 @@
-# Lenovo Fan Companion — tray preview 0.2.1 candidate
+# Lenovo Fan Companion — tray preview 0.3
 
-Extract the archive, then open `LenovoFanManual.exe`. Windows requests administrator approval because the existing Lenovo driver requires it. Opening the app sends no fan commands. Close any earlier manual preview before opening this version.
+Extract the archive, then open `LenovoFanManual.exe`. Windows requests administrator approval because the existing Lenovo driver and GameZone WMI provider require it. Opening the app sends no fan commands. Close any earlier manual preview before opening this version.
 
-- **Normal cooling** sends one Normal request. This reduced fan speed during user testing on the initial Y700.
-- **Boost test (3 sec)** sends one Boost request and attempts Normal after a three-second waiting period. **Stop test** ends that wait early. This is still a short test, not sustained cooling.
+- **Live firmware RPM** reads Fan 1 and Fan 2 speeds from the read-only Lenovo GameZone WMI interface every 2 seconds **only while the window is open**. Hiding to the tray stops polling completely so idle CPU stays near zero.
+- **Normal cooling** sends one EnergyDrv Normal request. This reduced fan speed during user testing on the initial Y700.
+- **Turbo test (5s)** sends one guarded GameZone `SetFanCooling(1)` request, waits up to five seconds while you watch Fan 1 & Fan 2 RPM, then automatically sends `SetFanCooling(0)`. If restoration fails, the button switches to **Retry Turbo Off** and blocks new tests until recovery succeeds.
+- **Boost test (3s)** sends one EnergyDrv Boost/dust-removal request and attempts Normal after three seconds. **Stop** ends either waiting period early.
 - **Close** and **Hide to tray** keep the app running in the notification area. Click its fan icon to reopen the window; right-click for controls and **Exit**. Windows may initially put the icon under the taskbar's hidden-icons arrow.
-- **Exit** stops an active test and waits for a Normal request before quitting. If Normal fails, the window opens and stays available for retry. A stuck driver, forced termination, sleep or power loss can prevent restoration; see MANUAL_TEST.md.
+- **Exit** stops an active test and waits for restoration (`Turbo Off` or `Normal`) before quitting. If restoration fails, the window opens and stays available for retry. A stuck call, forced termination, sleep or power loss can prevent restoration; see MANUAL_TEST.md.
 
 The app uses no temperature polling or periodic idle timer. A five-second warning timer runs only during a driver request; if the call remains pending, the window opens and reports an unknown fan state. This warning does not cancel or time out the driver call. It adds no startup task and does not install a driver or change login settings. It permits one copy per Windows session. If the notification area is unavailable, the app stays visible and Close exits instead. If Explorer restarts, the icon is registered again; failure brings back the window.
 
