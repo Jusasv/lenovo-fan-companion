@@ -1,7 +1,8 @@
-// MIT; see LICENSE and THIRD_PARTY_NOTICES.md. Experimental manual hardware test & live RPM.
+// MIT; see LICENSE and THIRD_PARTY_NOTICES.md. Native Y700 cooling companion (Preview 0.4).
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -15,13 +16,14 @@
 #include "gamezone_cooling.h"
 #include "gamezone_readonly.h"
 #include "manual_rules.h"
+#include "sensors_readonly.h"
 
 namespace {
 constexpr int Normal = 101, Boost = 102, Stop = 103, Open = 104, Exit = 105, Hide = 106, CopyHistory = 107;
-constexpr int HistoryEdit = 108, Turbo = 109, RefreshRpm = 110;
+constexpr int HistoryEdit = 108, Turbo = 109, Quiet = 110, ResetStats = 111, RefreshTelemetry = 112;
 constexpr UINT Completed = WM_APP + 1, TrayEvent = WM_APP + 2, RequestExit = WM_APP + 3;
-constexpr UINT CommandFinished = WM_APP + 4, PhaseChanged = WM_APP + 5, RpmUpdated = WM_APP + 6;
-constexpr UINT_PTR SmokeTimer = 1, PendingTimer = 2, RpmTimer = 3;
+constexpr UINT CommandFinished = WM_APP + 4, PhaseChanged = WM_APP + 5, TelemetryUpdated = WM_APP + 6;
+constexpr UINT_PTR SmokeTimer = 1, PendingTimer = 2, TelemetryTimer = 3;
 constexpr wchar_t WindowClass[] = L"LenovoFanCompanion.Manual";
 
 // Dark slate palette (pure native Win32, zero external UI framework).
@@ -38,22 +40,26 @@ constexpr COLORREF AccentAmber = RGB(245, 158, 11);
 constexpr COLORREF AccentBlue = RGB(56, 189, 248);
 constexpr COLORREF AccentRed = RGB(248, 113, 113);
 
-struct RpmSnapshot {
-    std::optional<unsigned> first, second;
-    HRESULT error = S_OK;
-    bool eligible = false;
+struct TelemetrySnapshot {
+    std::optional<unsigned> fan1, fan2;
+    std::optional<double> cpu, gpu;
+    std::wstring gpuSource;
+    HRESULT rpmError = S_OK;
     bool queried = false;
 };
 
-HWND mainWindow{}, normalButton{}, turboButton{}, boostButton{}, stopButton{}, historyWindow{};
-HWND hideButton{}, copyButton{}, refreshButton{}, exitButton{};
+HWND mainWindow{}, normalButton{}, turboButton{}, quietButton{}, boostButton{}, stopButton{}, historyWindow{};
+HWND hideButton{}, copyButton{}, resetButton{}, refreshButton{}, exitButton{};
 HANDLE stopEvent{};
 bool active = false, closeAfter = false, eligible = false;
+bool quietEnabled = false, quietEngaged = false;
 companion::ManualAction activeAction = companion::ManualAction::Normal;
 companion::ManualRecovery recovery;
+companion::QuietPolicy quietPolicy;
+companion::TelemetryStats stats;
 companion::SessionHistory history;
 unsigned phase = 2;
-HFONT bodyFont{}, headingFont{}, subFont{}, labelFont{}, rpmFont{}, buttonFont{}, monoFont{};
+HFONT bodyFont{}, headingFont{}, subFont{}, labelFont{}, valueFont{}, buttonFont{}, monoFont{};
 HBRUSH inputBrush{};
 HICON appIcon{};
 NOTIFYICONDATAW tray{};
@@ -61,8 +67,8 @@ bool trayAvailable = false;
 UINT taskbarCreated{};
 std::wstring lastStatus;
 std::wstring detectedModel, detectedBios;
-RpmSnapshot lastRpm;
-std::atomic_bool rpmPolling{false};
+TelemetrySnapshot lastTelemetry;
+std::atomic_bool telemetryPolling{false};
 std::atomic_bool appClosing{false};
 bool smokeTest = false;
 bool recoverySmoke = false;
@@ -79,6 +85,18 @@ int dpi_scale(HWND window, int value) {
 std::wstring hex_code(unsigned code) {
     std::wostringstream out;
     out << L"0x" << std::hex << std::uppercase << code;
+    return out.str();
+}
+
+std::wstring format_temp(double value) {
+    std::wostringstream out;
+    out << std::fixed << std::setprecision(1) << value << L" \u00B0C";
+    return out.str();
+}
+
+std::wstring format_temp_short(double value) {
+    std::wostringstream out;
+    out << std::fixed << std::setprecision(1) << value << L"\u00B0";
     return out.str();
 }
 
@@ -122,7 +140,7 @@ std::wstring error_text(unsigned error) {
 
 void copy_history() {
     if (!OpenClipboard(mainWindow)) { record(L"Clipboard busy. Try Copy history again."); return; }
-    const auto text = L"Lenovo Fan Companion 0.3 | Session history (local time)\r\nDriver/WMI acceptance is not measured fan speed.\r\n" + history_text();
+    const auto text = L"Lenovo Fan Companion 0.4 | Session history (local time)\r\nDriver/WMI acceptance is not measured fan speed.\r\n" + history_text();
     HGLOBAL storage = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
     bool copied = false;
     if (storage) {
@@ -175,12 +193,15 @@ HICON make_icon() {
 }
 
 void update_tip() {
-    const auto end = lastStatus.find_first_of(L"\r\n");
-    std::wstring tip = L"Lenovo Fan Companion: ";
-    if (lastRpm.first && lastRpm.second) {
-        tip += L"F1 " + std::to_wstring(*lastRpm.first) + L" / F2 " + std::to_wstring(*lastRpm.second) + L" RPM | ";
+    std::wstring tip = L"Lenovo Fan Companion";
+    if (recovery.turboActive) tip += L" [TURBO]";
+    else if (quietEngaged) tip += L" [QUIET]";
+    if (lastTelemetry.fan1 && lastTelemetry.fan2) {
+        tip += L" | " + std::to_wstring(*lastTelemetry.fan1) + L"/" + std::to_wstring(*lastTelemetry.fan2) + L" RPM";
     }
-    tip += lastStatus.substr(0, end);
+    if (const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu)) {
+        tip += L" | " + format_temp_short(*hottest);
+    }
     wcsncpy_s(tray.szTip, tip.c_str(), _TRUNCATE);
     if (trayAvailable) Shell_NotifyIconW(NIM_MODIFY, &tray);
 }
@@ -191,48 +212,56 @@ void status(const std::wstring& text) {
     if (mainWindow) InvalidateRect(mainWindow, nullptr, FALSE);
 }
 
-DWORD WINAPI rpm_worker(void*) {
-    auto* snapshot = new RpmSnapshot();
-    const auto result = companion::read_gamezone_fans(detectedModel, detectedBios);
-    snapshot->first = result.first;
-    snapshot->second = result.second;
-    snapshot->error = result.error;
-    snapshot->eligible = result.eligible;
+bool should_poll_telemetry() {
+    if (smokeTest || !eligible || !mainWindow || appClosing.load()) return false;
+    return IsWindowVisible(mainWindow) != FALSE || quietEnabled;
+}
+
+DWORD WINAPI telemetry_worker(void*) {
+    auto* snapshot = new TelemetrySnapshot();
+    const auto fans = companion::read_gamezone_fans(detectedModel, detectedBios);
+    snapshot->fan1 = fans.first;
+    snapshot->fan2 = fans.second;
+    snapshot->rpmError = fans.error;
+    const auto sensors = companion::read_readonly_sensors();
+    snapshot->cpu = sensors.cpu;
+    snapshot->gpu = sensors.gpu;
+    snapshot->gpuSource = sensors.gpuSource;
     snapshot->queried = true;
-    if (appClosing.load() || !mainWindow || !PostMessageW(mainWindow, RpmUpdated, 0, reinterpret_cast<LPARAM>(snapshot))) {
+    if (appClosing.load() || !mainWindow || !PostMessageW(mainWindow, TelemetryUpdated, 0, reinterpret_cast<LPARAM>(snapshot))) {
         delete snapshot;
-        rpmPolling.store(false);
+        telemetryPolling.store(false);
     }
     return 0;
 }
 
-void request_rpm_refresh() {
+void request_telemetry_refresh() {
     if (smokeTest || !eligible || appClosing.load()) return;
-    if (rpmPolling.exchange(true)) return;
-    HANDLE thread = CreateThread(nullptr, 0, rpm_worker, nullptr, 0, nullptr);
+    if (telemetryPolling.exchange(true)) return;
+    HANDLE thread = CreateThread(nullptr, 0, telemetry_worker, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);
-    else rpmPolling.store(false);
+    else telemetryPolling.store(false);
 }
 
-void start_rpm_polling() {
-    if (smokeTest || !eligible || !mainWindow) return;
-    SetTimer(mainWindow, RpmTimer, 2000, nullptr);
-    request_rpm_refresh();
-}
-
-void stop_rpm_polling() {
-    if (mainWindow) KillTimer(mainWindow, RpmTimer);
+void sync_telemetry_timer() {
+    if (!mainWindow) return;
+    if (should_poll_telemetry()) {
+        SetTimer(mainWindow, TelemetryTimer, 2000, nullptr);
+        request_telemetry_refresh();
+    } else {
+        KillTimer(mainWindow, TelemetryTimer);
+    }
 }
 
 void show_window() {
     ShowWindow(mainWindow, SW_RESTORE);
     SetForegroundWindow(mainWindow);
-    start_rpm_polling();
+    sync_telemetry_timer();
 }
 
 void hide_window() {
-    stop_rpm_polling();
     ShowWindow(mainWindow, SW_HIDE);
+    sync_telemetry_timer();
 }
 
 bool add_tray() {
@@ -255,13 +284,18 @@ void tray_menu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     const UINT normalFlags = eligible && !active ? MF_ENABLED : MF_GRAYED;
-    const bool retryTurbo = recovery.can_retry_turbo_off(eligible, active);
-    const UINT turboFlags = (retryTurbo || recovery.can_turbo(eligible, active)) ? MF_ENABLED : MF_GRAYED;
+    const bool turboOffAvail = recovery.can_turbo_off(eligible, active);
+    const UINT turboFlags = (turboOffAvail || recovery.can_turbo(eligible, active)) ? MF_ENABLED : MF_GRAYED;
+    const wchar_t* turboLabel = recovery.turboOffRequired ? L"Retry Turbo Off"
+                              : (recovery.turboActive ? L"Turbo: ON (turn off)" : L"Turbo: OFF (turn on)");
+    const UINT quietFlags = (eligible && !active && !recovery.needs_recovery() && !recovery.turboActive) ? MF_ENABLED : MF_GRAYED;
     const UINT boostFlags = recovery.can_boost(eligible, active) ? MF_ENABLED : MF_GRAYED;
+
     AppendMenuW(menu, MF_STRING, Open, L"Open Lenovo Fan Companion");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | normalFlags, Normal, L"Normal cooling");
-    AppendMenuW(menu, MF_STRING | turboFlags, Turbo, retryTurbo ? L"Retry Turbo Off" : L"Turbo test (5 sec)");
+    AppendMenuW(menu, MF_STRING | turboFlags | (recovery.turboActive ? MF_CHECKED : 0u), Turbo, turboLabel);
+    AppendMenuW(menu, MF_STRING | quietFlags | (quietEnabled ? MF_CHECKED : 0u), Quiet, L"Quiet (<50 \u00B0C)");
     AppendMenuW(menu, MF_STRING | boostFlags, Boost, L"Boost test (3 sec)");
     AppendMenuW(menu, MF_STRING | (active ? MF_ENABLED : MF_GRAYED), Stop, L"Stop test / restore");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -328,8 +362,9 @@ struct CommandResult {
 DWORD WINAPI worker(void* parameter) {
     auto* request = static_cast<Request*>(parameter);
     const auto action = request->action;
-    const bool isTurbo = action == companion::ManualAction::TurboExperiment || action == companion::ManualAction::TurboOff;
-    const bool isElevated = action == companion::ManualAction::DustBoost || action == companion::ManualAction::TurboExperiment;
+    const bool isTurbo = action == companion::ManualAction::TurboOn ||
+                         action == companion::ManualAction::TurboOff ||
+                         action == companion::ManualAction::TurboExperiment;
     auto send = [action, isTurbo](unsigned mode) {
         PostMessageW(mainWindow, PhaseChanged, mode, static_cast<LPARAM>(action));
         const ULONGLONG began = GetTickCount64();
@@ -338,50 +373,74 @@ DWORD WINAPI worker(void* parameter) {
         if (!PostMessageW(mainWindow, CommandFinished, 0, reinterpret_cast<LPARAM>(result))) delete result;
         return error;
     };
-    const DWORD waitMs = action == companion::ManualAction::TurboExperiment ? 5000u : 3000u;
-    request->outcome = companion::manual_sequence(isElevated, send, [action, waitMs] {
-        PostMessageW(mainWindow, PhaseChanged, 2, static_cast<LPARAM>(action));
-        if (!smokeTest) WaitForSingleObject(stopEvent, waitMs);
-    });
+
+    if (action == companion::ManualAction::TurboOn) {
+        request->outcome.requestedError = send(1u);
+    } else if (action == companion::ManualAction::TurboOff) {
+        request->outcome.requestedError = send(0u);
+    } else {
+        const bool isElevated = action == companion::ManualAction::DustBoost || action == companion::ManualAction::TurboExperiment;
+        const DWORD waitMs = action == companion::ManualAction::TurboExperiment ? 5000u : 3000u;
+        request->outcome = companion::manual_sequence(isElevated, send, [action, waitMs] {
+            PostMessageW(mainWindow, PhaseChanged, 2, static_cast<LPARAM>(action));
+            if (!smokeTest) WaitForSingleObject(stopEvent, waitMs);
+        });
+    }
     PostMessageW(mainWindow, Completed, 0, reinterpret_cast<LPARAM>(request));
     return 0;
 }
 
 void buttons() {
     EnableWindow(normalButton, eligible && !active);
-    const bool retryTurbo = recovery.can_retry_turbo_off(eligible, active);
-    SetWindowTextW(turboButton, retryTurbo ? L"Retry Turbo Off" : L"Turbo test (5s)");
-    EnableWindow(turboButton, retryTurbo || recovery.can_turbo(eligible, active));
+    const bool turboOffAvail = recovery.can_turbo_off(eligible, active);
+    const wchar_t* turboText = recovery.turboOffRequired ? L"Retry Turbo Off"
+                             : (recovery.turboActive ? L"Turbo: ON" : L"Turbo: OFF");
+    SetWindowTextW(turboButton, turboText);
+    EnableWindow(turboButton, turboOffAvail || recovery.can_turbo(eligible, active));
+
+    const wchar_t* quietText = quietEngaged ? L"Quiet: ACTIVE"
+                             : (quietEnabled ? L"Quiet: ARMED" : L"Quiet <50\u00B0C");
+    SetWindowTextW(quietButton, quietText);
+    EnableWindow(quietButton, eligible && !active && !recovery.needs_recovery() && !recovery.turboActive);
+
     EnableWindow(boostButton, recovery.can_boost(eligible, active));
     EnableWindow(stopButton, active);
     if (refreshButton) EnableWindow(refreshButton, eligible && !smokeTest);
-    InvalidateRect(normalButton, nullptr, FALSE);
-    InvalidateRect(turboButton, nullptr, FALSE);
-    InvalidateRect(boostButton, nullptr, FALSE);
-    InvalidateRect(stopButton, nullptr, FALSE);
-    if (refreshButton) InvalidateRect(refreshButton, nullptr, FALSE);
+
+    for (HWND b : {normalButton, turboButton, quietButton, boostButton, stopButton, refreshButton}) {
+        if (b) InvalidateRect(b, nullptr, FALSE);
+    }
 }
 
 void start_action(companion::ManualAction action) {
     if (!eligible || active) return;
     if (action == companion::ManualAction::DustBoost && !recovery.can_boost(eligible, active)) return;
+    if (action == companion::ManualAction::TurboOn && !recovery.can_turbo(eligible, active)) return;
     if (action == companion::ManualAction::TurboExperiment && !recovery.can_turbo(eligible, active)) return;
-    if (action == companion::ManualAction::TurboOff && !recovery.can_retry_turbo_off(eligible, active)) return;
+    if (action == companion::ManualAction::TurboOff && !recovery.can_turbo_off(eligible, active)) return;
+
+    if (action == companion::ManualAction::TurboOn || action == companion::ManualAction::DustBoost) {
+        quietEnabled = false;
+        quietEngaged = false;
+    }
+
     ResetEvent(stopEvent);
     auto request = std::make_unique<Request>();
     request->action = action;
     active = true;
     activeAction = action;
     buttons();
-    if (action == companion::ManualAction::TurboExperiment) {
-        status(L"Sending GameZone Turbo On (SetFanCooling). Turbo Off follows after up to 5s.\r\nWatch Fan 1 & Fan 2 RPM and your temperature monitor.");
+
+    if (action == companion::ManualAction::TurboOn) {
+        status(L"Enabling sustained Turbo (GameZone SetFanCooling = 1)\u2026");
     } else if (action == companion::ManualAction::TurboOff) {
-        status(L"Retrying GameZone Turbo Off (SetFanCooling = 0) to restore cooling state.");
+        status(L"Disabling Turbo (GameZone SetFanCooling = 0)\u2026");
     } else if (action == companion::ManualAction::DustBoost) {
-        status(L"Sending EnergyDrv Boost. Normal follows after up to 3 seconds.\r\nWatch both fans and temperatures.");
+        status(L"Sending EnergyDrv Boost (3s). Normal follows automatically.");
     } else {
-        status(L"Sending one EnergyDrv Normal command. Watch whether the fans settle.");
+        status(L"Sending EnergyDrv Normal cooling request\u2026");
     }
+
     HANDLE thread = CreateThread(nullptr, 0, worker, request.get(), 0, nullptr);
     if (thread) {
         recovery.requested_action(action);
@@ -392,6 +451,50 @@ void start_action(companion::ManualAction action) {
         buttons();
         status(L"Could not start command worker; no command sent.");
     }
+}
+
+void evaluate_quiet_policy() {
+    if (!quietEnabled || active || recovery.turboActive || recovery.needs_recovery()) return;
+    const auto decision = quietPolicy.evaluate(quietEnabled, quietEngaged, lastTelemetry.cpu, lastTelemetry.gpu);
+    const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu);
+    if (decision == companion::QuietDecision::EngageQuiet) {
+        quietEngaged = true;
+        record(L"Quiet engaged (" + format_temp(*hottest) + L" < 50.0 \u00B0C): requesting Normal settle.");
+        start_action(companion::ManualAction::Normal);
+    } else if (decision == companion::QuietDecision::ExitToNormalHot) {
+        quietEngaged = false;
+        record(L"Quiet paused (" + format_temp(*hottest) + L" >= 55.0 \u00B0C): firmware Auto resumed.");
+        status(L"Quiet paused (temp >= 55 \u00B0C). Firmware Auto active; re-arms below 50 \u00B0C.");
+        buttons();
+    } else if (decision == companion::QuietDecision::ExitToNormalNoSensor) {
+        quietEngaged = false;
+        record(L"Quiet standby: CPU/GPU temperature unavailable.");
+        status(L"Quiet standby: no live temperature sensor available. Firmware Auto active.");
+        buttons();
+    }
+}
+
+void toggle_quiet() {
+    if (!eligible || active || recovery.turboActive || recovery.needs_recovery()) return;
+    quietEnabled = !quietEnabled;
+    if (!quietEnabled) {
+        quietEngaged = false;
+        record(L"Quiet (<50 \u00B0C) disabled.");
+        status(L"Quiet (<50 \u00B0C) disabled. Firmware Auto active.");
+        buttons();
+        sync_telemetry_timer();
+        return;
+    }
+    record(L"Quiet (<50 \u00B0C) enabled. Engages Normal settle below 50 \u00B0C; releases at 55 \u00B0C.");
+    const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu);
+    if (!hottest) {
+        status(L"Quiet armed. Waiting for a valid CPU or GPU temperature reading (LibreHardwareMonitor / NVIDIA).");
+    } else if (*hottest >= quietPolicy.enterBelowC) {
+        status(L"Quiet armed (" + format_temp(*hottest) + L"). Will settle fans once below 50.0 \u00B0C.");
+    }
+    buttons();
+    sync_telemetry_timer();
+    evaluate_quiet_policy();
 }
 
 void draw_round_rect(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
@@ -431,15 +534,33 @@ void draw_button(const DRAWITEMSTRUCT* item) {
             fill = pressed ? RGB(153, 27, 27) : RGB(127, 29, 29);
             border = AccentRed;
             text = RGB(254, 242, 242);
+        } else if (recovery.turboActive) {
+            fill = pressed ? RGB(217, 119, 6) : RGB(180, 83, 9);
+            border = RGB(252, 211, 77);
+            text = RGB(255, 251, 235);
         } else {
-            fill = pressed ? RGB(180, 83, 9) : RGB(120, 53, 15);
+            fill = pressed ? RGB(146, 64, 14) : RGB(92, 42, 14);
             border = AccentAmber;
             text = RGB(255, 251, 235);
         }
+    } else if (id == Quiet) {
+        if (quietEngaged) {
+            fill = pressed ? RGB(2, 132, 199) : RGB(12, 74, 110);
+            border = RGB(125, 211, 252);
+            text = RGB(240, 249, 255);
+        } else if (quietEnabled) {
+            fill = pressed ? RGB(30, 64, 102) : RGB(22, 54, 82);
+            border = AccentBlue;
+            text = RGB(224, 242, 254);
+        } else {
+            fill = pressed ? RGB(30, 50, 72) : RGB(24, 38, 54);
+            border = RGB(56, 110, 148);
+            text = TextPrimary;
+        }
     } else if (id == Boost) {
-        fill = pressed ? RGB(30, 64, 102) : RGB(26, 46, 68);
-        border = AccentBlue;
-        text = RGB(240, 249, 255);
+        fill = pressed ? RGB(42, 56, 74) : RGB(30, 41, 54);
+        border = RGB(74, 96, 120);
+        text = TextPrimary;
     } else if (id == Stop) {
         fill = pressed ? RGB(153, 27, 27) : RGB(127, 29, 29);
         border = AccentRed;
@@ -456,74 +577,59 @@ void draw_button(const DRAWITEMSTRUCT* item) {
 
     if (focused && !disabled) border = TextPrimary;
 
-    // Paint parent card/window color behind corners.
-    const bool footer = (id == Hide || id == CopyHistory || id == RefreshRpm || id == Exit);
+    const bool footer = (id == Hide || id == CopyHistory || id == ResetStats || id == RefreshTelemetry || id == Exit);
     HBRUSH back = CreateSolidBrush(footer ? BgWindow : BgCard);
     FillRect(dc, &r, back);
     DeleteObject(back);
 
-    const int radius = dpi_scale(mainWindow, 8);
-    draw_round_rect(dc, r, radius, fill, border);
+    draw_round_rect(dc, r, dpi_scale(mainWindow, 8), fill, border);
 
     wchar_t caption[128]{};
     GetWindowTextW(item->hwndItem, caption, 128);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, text);
     HGDIOBJ oldFont = SelectObject(dc, buttonFont);
-    DrawTextW(dc, caption, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, caption, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, oldFont);
 }
 
-void draw_fan_card(HDC dc, HWND window, const RECT& card, const wchar_t* title,
-                   const std::optional<unsigned>& rpm, const wchar_t* footerNote) {
+void draw_metric_card(HDC dc, HWND window, const RECT& card, const wchar_t* title,
+                      const std::wstring& valueText, COLORREF valueColor,
+                      double ratio, COLORREF barColor, const std::wstring& footerText) {
     auto s = [window](int v) { return dpi_scale(window, v); };
     draw_round_rect(dc, card, s(10), BgCard, BorderCard);
-
     SetBkMode(dc, TRANSPARENT);
+
     HGDIOBJ oldFont = SelectObject(dc, labelFont);
     SetTextColor(dc, TextSecondary);
-    RECT labelRect{card.left + s(16), card.top + s(12), card.right - s(16), card.top + s(30)};
-    DrawTextW(dc, title, -1, &labelRect, DT_LEFT | DT_SINGLELINE);
+    RECT labelRect{card.left + s(14), card.top + s(10), card.right - s(14), card.top + s(26)};
+    DrawTextW(dc, title, -1, &labelRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    std::wstring valueText = L"Unavailable";
-    COLORREF valueColor = TextMuted;
-    if (smokeTest) {
-        valueText = L"Simulated";
-        valueColor = TextMuted;
-    } else if (!eligible) {
-        valueText = L"Locked";
-        valueColor = TextMuted;
-    } else if (!lastRpm.queried) {
-        valueText = L"Reading\u2026";
-        valueColor = TextSecondary;
-    } else if (rpm) {
-        valueText = std::to_wstring(*rpm) + L" RPM";
-        valueColor = *rpm == 0u ? TextSecondary : TextPrimary;
-    }
-
-    SelectObject(dc, rpmFont);
+    SelectObject(dc, valueFont);
     SetTextColor(dc, valueColor);
-    RECT valRect{card.left + s(16), card.top + s(34), card.right - s(16), card.top + s(70)};
-    DrawTextW(dc, valueText.c_str(), -1, &valRect, DT_LEFT | DT_SINGLELINE);
+    RECT valRect{card.left + s(14), card.top + s(28), card.right - s(14), card.top + s(60)};
+    DrawTextW(dc, valueText.c_str(), -1, &valRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Subtle visual activity bar (unlabeled; never displays a fabricated percentage).
-    RECT track{card.left + s(16), card.top + s(76), card.right - s(16), card.top + s(82)};
-    draw_round_rect(dc, track, s(4), BarTrack, BarTrack);
-    if (rpm && *rpm > 0u) {
-        const double ratio = companion::rpm_bar_ratio(*rpm);
-        const int fillWidth = (std::max)(s(6), static_cast<int>((track.right - track.left) * ratio));
-        RECT bar{track.left, track.top, (std::min)(track.right, track.left + fillWidth), track.bottom};
-        const bool elevatedActive = active && (activeAction == companion::ManualAction::TurboExperiment ||
-                                               activeAction == companion::ManualAction::DustBoost);
-        const COLORREF barColor = elevatedActive ? AccentAmber : AccentTeal;
-        draw_round_rect(dc, bar, s(4), barColor, barColor);
+    RECT track{card.left + s(14), card.top + s(66), card.right - s(14), card.top + s(71)};
+    draw_round_rect(dc, track, s(3), BarTrack, BarTrack);
+    if (ratio > 0.0) {
+        const int fillW = (std::max)(s(5), static_cast<int>((track.right - track.left) * ratio));
+        RECT bar{track.left, track.top, (std::min)(track.right, track.left + fillW), track.bottom};
+        draw_round_rect(dc, bar, s(3), barColor, barColor);
     }
 
     SelectObject(dc, subFont);
     SetTextColor(dc, TextMuted);
-    RECT footRect{card.left + s(16), card.top + s(88), card.right - s(16), card.bottom - s(8)};
-    DrawTextW(dc, footerNote, -1, &footRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT footRect{card.left + s(14), card.top + s(76), card.right - s(14), card.bottom - s(6)};
+    DrawTextW(dc, footerText.c_str(), -1, &footRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dc, oldFont);
+}
+
+COLORREF temp_color(double celsius) {
+    if (celsius >= 85.0) return AccentRed;
+    if (celsius >= 72.0) return AccentAmber;
+    if (celsius < 50.0) return AccentBlue;
+    return AccentTeal;
 }
 
 void paint_window(HWND window) {
@@ -544,19 +650,19 @@ void paint_window(HWND window) {
     // Header
     HGDIOBJ oldFont = SelectObject(dc, headingFont);
     SetTextColor(dc, TextPrimary);
-    RECT titleRect{s(24), s(18), s(430), s(52)};
-    DrawTextW(dc, L"Lenovo Fan Companion", -1, &titleRect, DT_LEFT | DT_SINGLELINE);
+    RECT titleRect{s(24), s(16), s(440), s(48)};
+    DrawTextW(dc, L"Lenovo Fan Companion", -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dc, subFont);
     SetTextColor(dc, TextSecondary);
-    RECT subRect{s(24), s(52), s(460), s(74)};
+    RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live firmware RPM \u00B7 Preview 0.3",
-              -1, &subRect, DT_LEFT | DT_SINGLELINE);
+                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4",
+              -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
-    RECT pill{client.right - s(196), s(24), client.right - s(24), s(52)};
-    const COLORREF pillDot = smokeTest ? AccentAmber : (eligible ? AccentTeal : TextMuted);
+    RECT pill{client.right - s(196), s(20), client.right - s(24), s(48)};
+    const COLORREF pillDot = smokeTest ? AccentAmber : (recovery.turboActive ? AccentAmber : (eligible ? AccentTeal : TextMuted));
     draw_round_rect(dc, pill, s(14), BgCard, BorderCard);
     HBRUSH dotBrush = CreateSolidBrush(pillDot);
     HPEN dotPen = CreatePen(PS_SOLID, 1, pillDot);
@@ -572,44 +678,87 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextPrimary);
     RECT pillText{pill.left + s(26), pill.top, pill.right - s(10), pill.bottom};
     DrawTextW(dc, smokeTest ? L"TEST MODE" : (eligible ? L"80NV \u00B7 CDCN54WW" : L"UNVERIFIED"),
-              -1, &pillText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+              -1, &pillText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Telemetry Cards (Fan 1 & Fan 2)
+    // 2x2 Telemetry Grid
     const int contentW = client.right - s(48);
-    const int cardGap = s(14);
-    const int fanCardW = (contentW - cardGap) / 2;
-    RECT fan1Rect{s(24), s(84), s(24) + fanCardW, s(196)};
-    RECT fan2Rect{fan1Rect.right + cardGap, s(84), client.right - s(24), s(196)};
+    const int cardGap = s(12);
+    const int cardW = (contentW - cardGap) / 2;
+    const int cardH = s(98);
+    RECT rFan1{s(24), s(78), s(24) + cardW, s(78) + cardH};
+    RECT rFan2{rFan1.right + cardGap, s(78), client.right - s(24), s(78) + cardH};
+    RECT rCpu{s(24), rFan1.bottom + cardGap, s(24) + cardW, rFan1.bottom + cardGap + cardH};
+    RECT rGpu{rCpu.right + cardGap, rFan1.bottom + cardGap, client.right - s(24), rFan1.bottom + cardGap + cardH};
 
-    std::wstring fan2Foot = L"Live while open \u00B7 paused in tray";
-    if (smokeTest) fan2Foot = L"Telemetry disabled in test mode";
-    else if (!eligible) fan2Foot = L"Restricted to 80NV / CDCN54WW";
-    else if (lastRpm.queried && FAILED(lastRpm.error)) {
-        if (lastRpm.error == E_ACCESSDENIED || lastRpm.error == static_cast<HRESULT>(WBEM_E_ACCESS_DENIED))
-            fan2Foot = L"Administrator access required";
-        else fan2Foot = L"WMI read unavailable (" + hex_code(static_cast<unsigned>(lastRpm.error)) + L")";
-    }
-    draw_fan_card(dc, window, fan1Rect, L"FAN 1 \u00B7 FIRMWARE RPM", lastRpm.first, L"GameZone WMI \u00B7 read-only");
-    draw_fan_card(dc, window, fan2Rect, L"FAN 2 \u00B7 FIRMWARE RPM", lastRpm.second, fan2Foot.c_str());
+    const bool elevated = recovery.turboActive || (active && (activeAction == companion::ManualAction::TurboOn ||
+                                                              activeAction == companion::ManualAction::DustBoost));
+    const COLORREF fanBar = elevated ? AccentAmber : (quietEngaged ? AccentBlue : AccentTeal);
+
+    auto rpmVal = [&](const std::optional<unsigned>& v) -> std::pair<std::wstring, COLORREF> {
+        if (smokeTest) return {L"Simulated", TextMuted};
+        if (!eligible) return {L"Locked", TextMuted};
+        if (!lastTelemetry.queried) return {L"Reading\u2026", TextSecondary};
+        if (!v) return {L"Unavailable", TextMuted};
+        return {std::to_wstring(*v) + L" RPM", *v == 0u ? TextSecondary : TextPrimary};
+    };
+    auto tempVal = [&](const std::optional<double>& v) -> std::pair<std::wstring, COLORREF> {
+        if (smokeTest) return {L"Simulated", TextMuted};
+        if (!lastTelemetry.queried) return {L"Reading\u2026", TextSecondary};
+        if (!v) return {L"Unavailable", TextMuted};
+        return {format_temp(*v), TextPrimary};
+    };
+
+    const auto [f1Text, f1Col] = rpmVal(lastTelemetry.fan1);
+    const auto [f2Text, f2Col] = rpmVal(lastTelemetry.fan2);
+    const auto [cpuText, cpuCol] = tempVal(lastTelemetry.cpu);
+    const auto [gpuText, gpuCol] = tempVal(lastTelemetry.gpu);
+
+    std::wstring f1Foot = stats.fan1.has_values()
+        ? (L"Min " + std::to_wstring(*stats.fan1.minValue) + L" \u00B7 Max " + std::to_wstring(*stats.fan1.maxValue) + L" RPM")
+        : L"GameZone WMI \u00B7 read-only";
+    std::wstring f2Foot = stats.fan2.has_values()
+        ? (L"Min " + std::to_wstring(*stats.fan2.minValue) + L" \u00B7 Max " + std::to_wstring(*stats.fan2.maxValue) + L" RPM")
+        : L"Live while open \u00B7 paused in tray";
+    std::wstring cpuFoot = stats.cpu.has_values()
+        ? (L"Min " + format_temp_short(*stats.cpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.cpu.maxValue) + L" \u00B7 LHM WMI")
+        : L"Requires LibreHardwareMonitor WMI";
+    std::wstring gpuFoot = stats.gpu.has_values()
+        ? (L"Min " + format_temp_short(*stats.gpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.gpu.maxValue) +
+           (lastTelemetry.gpuSource.find(L"NVML") != std::wstring::npos ? L" \u00B7 NVML"
+           : (lastTelemetry.gpuSource.find(L"NVAPI") != std::wstring::npos ? L" \u00B7 NVAPI" : L" \u00B7 LHM")))
+        : L"NVIDIA NVML / NVAPI or LHM";
+
+    draw_metric_card(dc, window, rFan1, L"FAN 1 \u00B7 FIRMWARE RPM", f1Text, f1Col,
+        lastTelemetry.fan1 ? companion::rpm_bar_ratio(*lastTelemetry.fan1) : 0.0, fanBar, f1Foot);
+    draw_metric_card(dc, window, rFan2, L"FAN 2 \u00B7 FIRMWARE RPM", f2Text, f2Col,
+        lastTelemetry.fan2 ? companion::rpm_bar_ratio(*lastTelemetry.fan2) : 0.0, fanBar, f2Foot);
+    draw_metric_card(dc, window, rCpu, L"CPU TEMPERATURE", cpuText, cpuCol,
+        lastTelemetry.cpu ? companion::temp_bar_ratio(*lastTelemetry.cpu) : 0.0,
+        lastTelemetry.cpu ? temp_color(*lastTelemetry.cpu) : BarTrack, cpuFoot);
+    draw_metric_card(dc, window, rGpu, L"GPU TEMPERATURE", gpuText, gpuCol,
+        lastTelemetry.gpu ? companion::temp_bar_ratio(*lastTelemetry.gpu) : 0.0,
+        lastTelemetry.gpu ? temp_color(*lastTelemetry.gpu) : BarTrack, gpuFoot);
 
     // Controls Card
-    RECT ctrlCard{s(24), s(210), client.right - s(24), s(380)};
+    RECT ctrlCard{s(24), s(298), client.right - s(24), s(464)};
     draw_round_rect(dc, ctrlCard, s(10), BgCard, BorderCard);
 
     SelectObject(dc, labelFont);
     SetTextColor(dc, TextSecondary);
-    RECT ctrlTitle{ctrlCard.left + s(16), ctrlCard.top + s(12), ctrlCard.left + s(260), ctrlCard.top + s(30)};
-    DrawTextW(dc, L"MANUAL CONTROLS", -1, &ctrlTitle, DT_LEFT | DT_SINGLELINE);
+    RECT ctrlTitle{ctrlCard.left + s(16), ctrlCard.top + s(12), ctrlCard.left + s(240), ctrlCard.top + s(28)};
+    DrawTextW(dc, L"COOLING CONTROLS", -1, &ctrlTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dc, subFont);
     SetTextColor(dc, TextMuted);
-    RECT ctrlHint{ctrlCard.left + s(220), ctrlCard.top + s(12), ctrlCard.right - s(16), ctrlCard.top + s(30)};
-    DrawTextW(dc, L"Keep your temp monitor visible", -1, &ctrlHint, DT_RIGHT | DT_SINGLELINE);
+    RECT ctrlHint{ctrlCard.left + s(240), ctrlCard.top + s(12), ctrlCard.right - s(16), ctrlCard.top + s(28)};
+    DrawTextW(dc, L"Turbo auto-restores OFF on Exit/Sleep", -1, &ctrlHint, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Status strip inside Controls Card
-    RECT statusBox{ctrlCard.left + s(16), ctrlCard.top + s(92), ctrlCard.right - s(16), ctrlCard.bottom - s(14)};
+    RECT statusBox{ctrlCard.left + s(16), ctrlCard.top + s(88), ctrlCard.right - s(16), ctrlCard.bottom - s(14)};
     draw_round_rect(dc, statusBox, s(8), BgInput, BorderCard);
-    const COLORREF accent = recovery.needs_recovery() ? AccentRed : (active ? AccentAmber : AccentTeal);
+    const COLORREF accent = recovery.needs_recovery() ? AccentRed
+                          : (recovery.turboActive || active ? AccentAmber
+                          : (quietEngaged ? AccentBlue : AccentTeal));
     RECT accentBar{statusBox.left + s(1), statusBox.top + s(6), statusBox.left + s(5), statusBox.bottom - s(6)};
     draw_round_rect(dc, accentBar, s(3), accent, accent);
 
@@ -619,18 +768,18 @@ void paint_window(HWND window) {
     DrawTextW(dc, lastStatus.c_str(), -1, &statusText, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
     // Session History Card
-    RECT histCard{s(24), s(394), client.right - s(24), s(576)};
+    RECT histCard{s(24), s(476), client.right - s(24), s(634)};
     draw_round_rect(dc, histCard, s(10), BgCard, BorderCard);
 
     SelectObject(dc, labelFont);
     SetTextColor(dc, TextSecondary);
-    RECT histTitle{histCard.left + s(16), histCard.top + s(12), histCard.left + s(240), histCard.top + s(30)};
-    DrawTextW(dc, L"SESSION HISTORY", -1, &histTitle, DT_LEFT | DT_SINGLELINE);
+    RECT histTitle{histCard.left + s(16), histCard.top + s(10), histCard.left + s(240), histCard.top + s(26)};
+    DrawTextW(dc, L"SESSION HISTORY", -1, &histTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dc, subFont);
     SetTextColor(dc, TextMuted);
-    RECT histHint{histCard.left + s(240), histCard.top + s(12), histCard.right - s(16), histCard.top + s(30)};
-    DrawTextW(dc, L"Last 50 events \u00B7 memory only", -1, &histHint, DT_RIGHT | DT_SINGLELINE);
+    RECT histHint{histCard.left + s(240), histCard.top + s(10), histCard.right - s(16), histCard.top + s(26)};
+    DrawTextW(dc, L"Last 50 events \u00B7 memory only", -1, &histHint, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dc, oldFont);
     BitBlt(screenDc, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
@@ -661,12 +810,12 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             return CreateFontW(-s(px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
         };
-        headingFont = mkFont(23, FW_SEMIBOLD);
-        rpmFont = mkFont(28, FW_SEMIBOLD);
+        headingFont = mkFont(22, FW_SEMIBOLD);
+        valueFont = mkFont(24, FW_SEMIBOLD);
         bodyFont = mkFont(14, FW_NORMAL);
-        subFont = mkFont(13, FW_NORMAL);
-        labelFont = mkFont(12, FW_SEMIBOLD);
-        buttonFont = mkFont(14, FW_SEMIBOLD);
+        subFont = mkFont(12, FW_NORMAL);
+        labelFont = mkFont(11, FW_SEMIBOLD);
+        buttonFont = mkFont(13, FW_SEMIBOLD);
         monoFont = mkFont(13, FW_NORMAL, L"Consolas");
         inputBrush = CreateSolidBrush(BgInput);
 
@@ -676,34 +825,37 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
         };
 
-        // Controls card buttons (inside x=24..636, y=210..380)
-        normalButton = mkButton(L"Normal cooling", 40, 248, 146, 38, Normal);
-        turboButton = mkButton(L"Turbo test (5s)", 196, 248, 148, 38, Turbo);
-        boostButton = mkButton(L"Boost test (3s)", 354, 248, 146, 38, Boost);
-        stopButton = mkButton(L"Stop", 510, 248, 110, 38, Stop);
+        // 5 controls inside Controls Card (x=40..640, total 600px)
+        normalButton = mkButton(L"Normal", 40, 336, 108, 38, Normal);
+        turboButton = mkButton(L"Turbo: OFF", 158, 336, 126, 38, Turbo);
+        quietButton = mkButton(L"Quiet <50\u00B0C", 294, 336, 124, 38, Quiet);
+        boostButton = mkButton(L"Boost (3s)", 428, 336, 112, 38, Boost);
+        stopButton = mkButton(L"Stop", 550, 336, 90, 38, Stop);
 
-        // History edit inside History card (x=24..636, y=394..576)
+        // History box inside History Card (x=40..640, y=510..622)
         historyWindow = CreateWindowW(L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-            s(40), s(430), s(580), s(132), window,
+            s(40), s(510), s(600), s(112), window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(HistoryEdit)), nullptr, nullptr);
         SendMessageW(historyWindow, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont), TRUE);
         SendMessageW(historyWindow, EM_SETLIMITTEXT, 32768, 0);
+        SetWindowTheme(historyWindow, L"DarkMode_Explorer", nullptr);
 
-        // Footer buttons
-        hideButton = mkButton(L"Hide to tray", 24, 592, 130, 34, Hide);
-        copyButton = mkButton(L"Copy history", 164, 592, 130, 34, CopyHistory);
-        refreshButton = mkButton(L"Refresh RPM", 304, 592, 130, 34, RefreshRpm);
-        exitButton = mkButton(L"Exit", 536, 592, 100, 34, Exit);
+        // Footer buttons (y=646)
+        hideButton = mkButton(L"Hide to tray", 24, 646, 114, 34, Hide);
+        copyButton = mkButton(L"Copy history", 148, 646, 114, 34, CopyHistory);
+        resetButton = mkButton(L"Reset Min/Max", 272, 646, 126, 34, ResetStats);
+        refreshButton = mkButton(L"Refresh", 408, 646, 96, 34, RefreshTelemetry);
+        exitButton = mkButton(L"Exit", 560, 646, 96, 34, Exit);
 
-        status(eligible ? L"Ready. No fan commands have been sent.\r\nModel 80NV / BIOS CDCN54WW matched; live RPM reads GameZone WMI."
+        status(eligible ? L"Ready. No fan commands sent on launch.\r\nModel 80NV / BIOS CDCN54WW verified; live RPM & sensors active."
                         : L"Controls disabled. This build is restricted to model 80NV / BIOS CDCN54WW.");
         buttons();
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (!add_tray()) status(L"Tray unavailable. The window will stay accessible; Close exits the app.");
         record(smokeTest ? L"SIMULATION: hardware access disabled." : L"Session started. No fan commands sent on launch.");
         if (!eligible) record(L"Controls unavailable: model/BIOS gate or event initialization did not pass.");
-        start_rpm_polling();
+        sync_telemetry_timer();
         return 0;
     }
     case WM_DRAWITEM:
@@ -716,7 +868,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         paint_window(window);
         return 0;
     case WM_ERASEBKGND:
-        return 1; // Double-buffered WM_PAINT handles full client area.
+        return 1;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
         HDC context = reinterpret_cast<HDC>(wparam);
@@ -733,12 +885,24 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         }
         else if (LOWORD(wparam) == Exit) SendMessageW(window, RequestExit, 0, 0);
         else if (LOWORD(wparam) == CopyHistory) copy_history();
-        else if (LOWORD(wparam) == RefreshRpm) request_rpm_refresh();
-        else if (LOWORD(wparam) == Normal) start_action(companion::ManualAction::Normal);
+        else if (LOWORD(wparam) == ResetStats) {
+            stats.reset();
+            record(L"Recorded min/max stats reset.");
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        else if (LOWORD(wparam) == RefreshTelemetry) request_telemetry_refresh();
+        else if (LOWORD(wparam) == Normal) {
+            quietEnabled = false;
+            quietEngaged = false;
+            sync_telemetry_timer();
+            start_action(recovery.turboActive ? companion::ManualAction::TurboOff
+                                              : companion::ManualAction::Normal);
+        }
         else if (LOWORD(wparam) == Boost) start_action(companion::ManualAction::DustBoost);
+        else if (LOWORD(wparam) == Quiet) toggle_quiet();
         else if (LOWORD(wparam) == Turbo) {
-            start_action(recovery.turboOffRequired ? companion::ManualAction::TurboOff
-                                                   : companion::ManualAction::TurboExperiment);
+            start_action(recovery.can_turbo_off(eligible, active) ? companion::ManualAction::TurboOff
+                                                                  : companion::ManualAction::TurboOn);
         }
         else if (LOWORD(wparam) == Stop && active) {
             SetEvent(stopEvent);
@@ -746,13 +910,18 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             status(L"Stop requested. Waiting for the current call, then restoring cooling state.");
         }
         return 0;
-    case RpmUpdated: {
-        std::unique_ptr<RpmSnapshot> snapshot(reinterpret_cast<RpmSnapshot*>(lparam));
-        rpmPolling.store(false);
+    case TelemetryUpdated: {
+        std::unique_ptr<TelemetrySnapshot> snapshot(reinterpret_cast<TelemetrySnapshot*>(lparam));
+        telemetryPolling.store(false);
         if (snapshot) {
-            lastRpm = *snapshot;
+            lastTelemetry = *snapshot;
+            if (lastTelemetry.fan1) stats.fan1.record(*lastTelemetry.fan1);
+            if (lastTelemetry.fan2) stats.fan2.record(*lastTelemetry.fan2);
+            if (lastTelemetry.cpu) stats.cpu.record(*lastTelemetry.cpu);
+            if (lastTelemetry.gpu) stats.gpu.record(*lastTelemetry.gpu);
             update_tip();
             InvalidateRect(window, nullptr, FALSE);
+            evaluate_quiet_policy();
         }
         return 0;
     }
@@ -762,37 +931,41 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         KillTimer(window, PendingTimer);
         const auto action = request->action;
         const auto& result = request->outcome;
-        const bool isElevated = action == companion::ManualAction::DustBoost || action == companion::ManualAction::TurboExperiment;
-        const unsigned finalError = isElevated ? result.restoreError : result.requestedError;
+        const bool isTimed = action == companion::ManualAction::DustBoost || action == companion::ManualAction::TurboExperiment;
+        const unsigned finalError = isTimed ? result.restoreError : result.requestedError;
         recovery.completed_action(action, result);
+
         if (finalError == 0) {
-            if (action == companion::ManualAction::TurboExperiment) {
-                status(result.requestedError == 0
-                    ? L"GameZone accepted Turbo On and Turbo Off. Watch Fan 1 & Fan 2 RPM to verify response."
-                    : L"Turbo On failed (" + error_text(result.requestedError) + L"). Subsequent Turbo Off was accepted.");
+            if (action == companion::ManualAction::TurboOn) {
+                status(L"Turbo ON (SetFanCooling = 1). Click Turbo: ON to turn off, or Exit to auto-restore.");
             } else if (action == companion::ManualAction::TurboOff) {
-                status(L"GameZone accepted Turbo Off. Recovery complete; tests unlocked.");
+                status(L"Turbo OFF (SetFanCooling = 0). Returned to firmware cooling.");
             } else if (action == companion::ManualAction::DustBoost) {
                 status(result.requestedError == 0
-                    ? L"Driver accepted Boost and subsequent Normal. Watch Fan 1 & Fan 2 RPM to verify response."
+                    ? L"Driver accepted Boost and subsequent Normal."
                     : L"Boost failed (" + error_text(result.requestedError) + L"). Subsequent Normal was accepted.");
             } else {
-                status(L"Driver accepted Normal cooling. Watch Fan 1 & Fan 2 RPM and temperatures.");
+                status(quietEngaged
+                    ? L"Quiet active (<50 \u00B0C): Normal settle accepted. Releases automatically at 55 \u00B0C."
+                    : L"Driver accepted Normal cooling.");
             }
         } else {
-            const bool turboFail = action == companion::ManualAction::TurboExperiment || action == companion::ManualAction::TurboOff;
-            status((turboFail ? L"Turbo Off restore failed (" : L"Normal request failed (") +
+            const bool turboFail = action == companion::ManualAction::TurboOn ||
+                                   action == companion::ManualAction::TurboOff ||
+                                   action == companion::ManualAction::TurboExperiment;
+            status((turboFail ? L"Turbo command failed (" : L"Normal request failed (") +
                 error_text(finalError) + L").\r\nFan state unknown. " +
-                (turboFail ? L"Use Retry Turbo Off to unlock tests." : L"Retry Normal to unlock tests."));
-            record(turboFail ? L"Recovery required. Tests blocked until Turbo Off is accepted."
-                             : L"Recovery required. Tests blocked until a Normal request is accepted.");
+                (turboFail ? L"Use Retry Turbo Off to restore." : L"Retry Normal to unlock modes."));
+            record(turboFail ? L"Recovery required. Modes blocked until Turbo Off is accepted."
+                             : L"Recovery required. Modes blocked until a Normal request is accepted.");
             closeAfter = false;
             show_window();
         }
         buttons();
-        if (IsWindowVisible(window)) request_rpm_refresh();
+        update_tip();
+        if (should_poll_telemetry()) request_telemetry_refresh();
         if (closeAfter && finalError == 0) {
-            if (recovery.turboOffRequired) start_action(companion::ManualAction::TurboOff);
+            if (recovery.turboActive || recovery.turboOffRequired) start_action(companion::ManualAction::TurboOff);
             else if (recovery.normalRequired) start_action(companion::ManualAction::Normal);
             else DestroyWindow(window);
         }
@@ -802,11 +975,13 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         if (trayAvailable) { hide_window(); return 0; }
         [[fallthrough]];
     case RequestExit:
+        quietEnabled = false;
+        quietEngaged = false;
         if (active) {
             closeAfter = true;
             SetEvent(stopEvent);
             status(L"Restoring cooling state before closing. Waiting for the current call.");
-        } else if (recovery.turboOffRequired) {
+        } else if (recovery.turboActive || recovery.turboOffRequired) {
             closeAfter = true;
             start_action(companion::ManualAction::TurboOff);
         } else if (recovery.normalRequired) {
@@ -819,12 +994,13 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case PhaseChanged: {
         phase = static_cast<unsigned>(wparam);
         const auto action = static_cast<companion::ManualAction>(lparam);
-        const bool isTurbo = action == companion::ManualAction::TurboExperiment || action == companion::ManualAction::TurboOff;
+        const bool isTurbo = action == companion::ManualAction::TurboOn ||
+                             action == companion::ManualAction::TurboOff ||
+                             action == companion::ManualAction::TurboExperiment;
         KillTimer(window, PendingTimer);
         if (phase == 2) {
-            status(isTurbo ? L"Turbo On accepted. Waiting up to 5 seconds before restoring Turbo Off."
-                           : L"Boost accepted. Waiting up to 3 seconds before requesting Normal.");
-            if (IsWindowVisible(window)) request_rpm_refresh();
+            status(L"Boost accepted. Waiting up to 3 seconds before requesting Normal.");
+            if (should_poll_telemetry()) request_telemetry_refresh();
         } else {
             const wchar_t* label = isTurbo ? (phase == 1 ? L"Turbo On" : L"Turbo Off")
                                            : (phase == 1 ? L"Boost" : L"Normal");
@@ -837,8 +1013,9 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case CommandFinished: {
         std::unique_ptr<CommandResult> result(reinterpret_cast<CommandResult*>(lparam));
         KillTimer(window, PendingTimer);
-        const bool isTurbo = result->action == companion::ManualAction::TurboExperiment ||
-                             result->action == companion::ManualAction::TurboOff;
+        const bool isTurbo = result->action == companion::ManualAction::TurboOn ||
+                             result->action == companion::ManualAction::TurboOff ||
+                             result->action == companion::ManualAction::TurboExperiment;
         const wchar_t* label = isTurbo ? (result->mode ? L"Turbo On" : L"Turbo Off")
                                        : (result->mode ? L"Boost" : L"Normal");
         record(std::wstring(smokeTest ? L"SIMULATED " : L"") + label +
@@ -853,8 +1030,9 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             show_window();
         return 0;
     case WM_TIMER:
-        if (wparam == RpmTimer) {
-            if (IsWindowVisible(window)) request_rpm_refresh();
+        if (wparam == TelemetryTimer) {
+            if (should_poll_telemetry()) request_telemetry_refresh();
+            else KillTimer(window, TelemetryTimer);
             return 0;
         }
         if (wparam == PendingTimer) {
@@ -878,7 +1056,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
                 const bool locked = recovery.normalRequired && !IsWindowEnabled(boostButton) &&
                                     !IsWindowEnabled(turboButton) && IsWindowEnabled(normalButton);
                 start_action(companion::ManualAction::DustBoost);
-                start_action(companion::ManualAction::TurboExperiment);
+                start_action(companion::ManualAction::TurboOn);
                 if (!locked || commandAttempts.load() != before || before != 2 ||
                     history_text().find(L"SIMULATED Normal failed") == std::wstring::npos) {
                     KillTimer(window, SmokeTimer); DestroyWindow(window); PostQuitMessage(1); return 0;
@@ -896,27 +1074,38 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
                     KillTimer(window, SmokeTimer); DestroyWindow(window); PostQuitMessage(1); return 0;
                 }
                 recoverySmokePhase = 3;
-                start_action(companion::ManualAction::TurboExperiment);
+                start_action(companion::ManualAction::TurboOn);
                 return 0;
             }
             if (recoverySmokePhase == 3) {
+                const bool turboOnOk = recovery.turboActive && !IsWindowEnabled(boostButton) &&
+                                       !IsWindowEnabled(quietButton) && IsWindowEnabled(turboButton) &&
+                                       commandAttempts.load() == 4;
+                if (!turboOnOk) {
+                    KillTimer(window, SmokeTimer); DestroyWindow(window); PostQuitMessage(1); return 0;
+                }
+                recoverySmokePhase = 4;
+                start_action(companion::ManualAction::TurboOff); // Simulated failure -> turboOffRequired.
+                return 0;
+            }
+            if (recoverySmokePhase == 4) {
                 const unsigned before = commandAttempts.load();
                 const bool turboLocked = recovery.turboOffRequired && !IsWindowEnabled(boostButton) &&
                                          IsWindowEnabled(turboButton);
                 start_action(companion::ManualAction::DustBoost);
-                start_action(companion::ManualAction::TurboExperiment);
                 if (!turboLocked || commandAttempts.load() != before || before != 5 ||
                     history_text().find(L"SIMULATED Turbo Off failed") == std::wstring::npos) {
                     KillTimer(window, SmokeTimer); DestroyWindow(window); PostQuitMessage(1); return 0;
                 }
                 simulatedTurboOffFailure.store(false);
-                recoverySmokePhase = 4;
+                recoverySmokePhase = 5;
                 start_action(companion::ManualAction::TurboOff);
                 return 0;
             }
             KillTimer(window, SmokeTimer);
-            const bool passed = !recovery.needs_recovery() && IsWindowEnabled(boostButton) &&
-                                IsWindowEnabled(turboButton) && commandAttempts.load() == 6 &&
+            const bool passed = !recovery.needs_recovery() && !recovery.turboActive &&
+                                IsWindowEnabled(boostButton) && IsWindowEnabled(turboButton) &&
+                                commandAttempts.load() == 6 &&
                                 history_text().find(L"SIMULATED Turbo Off accepted") != std::wstring::npos;
             SendMessageW(window, WM_COMMAND, Exit, 0);
             PostQuitMessage(passed ? 0 : 1);
@@ -933,23 +1122,27 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             }
             const bool hadTray = trayAvailable;
             SendMessageW(window, WM_COMMAND, Exit, 0);
-            // 3 means no Explorer tray on this desktop; fallback Exit still exercised.
             PostQuitMessage(passed && commandAttempts.load() == 0 ? (hadTray ? 0 : 3) : 1);
         }
         return 0;
     case WM_POWERBROADCAST:
-        if (wparam == PBT_APMSUSPEND && active) SetEvent(stopEvent);
+        if (wparam == PBT_APMSUSPEND) {
+            quietEnabled = false;
+            quietEngaged = false;
+            if (active) SetEvent(stopEvent);
+            else if (recovery.turboActive) start_action(companion::ManualAction::TurboOff);
+        }
         return TRUE;
     case WM_DESTROY:
         appClosing.store(true);
-        stop_rpm_polling();
+        KillTimer(window, TelemetryTimer);
         if (trayAvailable) Shell_NotifyIconW(NIM_DELETE, &tray);
         if (stopEvent) CloseHandle(stopEvent);
         if (bodyFont) DeleteObject(bodyFont);
         if (headingFont) DeleteObject(headingFont);
         if (subFont) DeleteObject(subFont);
         if (labelFont) DeleteObject(labelFont);
-        if (rpmFont) DeleteObject(rpmFont);
+        if (valueFont) DeleteObject(valueFont);
         if (buttonFont) DeleteObject(buttonFont);
         if (monoFont) DeleteObject(monoFont);
         if (inputBrush) DeleteObject(inputBrush);
@@ -963,7 +1156,6 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    // CI startup check exits before device access or commands, including on matching hardware.
     int argumentCount = 0;
     LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
     if (!arguments) return 1;
@@ -989,7 +1181,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (SUCCEEDED(com)) CoUninitialize();
         return smokeTest ? 2 : 0;
     }
-    // The preceding manual preview predates the mutex. Do not run beside it.
     if (HWND existing = FindWindowW(WindowClass, nullptr)) {
         ShowWindow(existing, SW_RESTORE);
         SetForegroundWindow(existing);
@@ -1015,7 +1206,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     const int dpi = static_cast<int>(GetDpiForSystem());
-    RECT desired{0, 0, MulDiv(660, dpi, 96), MulDiv(644, dpi, 96)};
+    RECT desired{0, 0, MulDiv(680, dpi, 96), MulDiv(696, dpi, 96)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRectEx(&desired, style, FALSE, 0);
     HWND window = CreateWindowW(type.lpszClassName, L"Lenovo Fan Companion", style,

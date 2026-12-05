@@ -35,7 +35,8 @@ int main() {
     ManualRecovery recovery;
     check(recovery.can_boost(true, false));
     check(recovery.can_turbo(true, false));
-    check(!recovery.can_retry_turbo_off(true, false));
+    check(!recovery.can_turbo_off(true, false));
+    check(!recovery.needs_exit_restore());
     check(!recovery.can_boost(false, false) && !recovery.can_boost(true, true));
     check(!recovery.can_turbo(false, false) && !recovery.can_turbo(true, true));
 
@@ -51,33 +52,57 @@ int main() {
     check(!recovery.normalRequired && !recovery.needs_recovery());
     check(recovery.can_boost(true, false) && recovery.can_turbo(true, false));
 
-    recovery.requested(true);
-    recovery.completed(true, {5, 0});
-    check(!recovery.normalRequired); // Failed Boost still recovered via accepted Normal.
-
-    // GameZone Turbo / TurboOff recovery lockout blocks Boost and new Turbo, enables Retry Turbo Off.
-    recovery.requested_action(ManualAction::TurboExperiment);
-    check(recovery.turboOffRequired && recovery.needs_recovery());
+    // Sustained TurboOn / TurboOff lifecycle & recovery lockout.
+    recovery.completed_action(ManualAction::TurboOn, {0, 0});
+    check(recovery.turboActive && !recovery.turboOffRequired && recovery.needs_exit_restore());
     check(!recovery.can_boost(true, false) && !recovery.can_turbo(true, false));
-    recovery.completed_action(ManualAction::TurboExperiment, {0, 31});
-    check(recovery.turboOffRequired && recovery.can_retry_turbo_off(true, false));
-    check(!recovery.can_boost(true, false) && !recovery.can_turbo(true, false));
-    recovery.completed_action(ManualAction::TurboOff, {5, 0});
-    check(recovery.turboOffRequired && recovery.can_retry_turbo_off(true, false));
+    check(recovery.can_turbo_off(true, false));
+    recovery.completed_action(ManualAction::TurboOff, {31, 0});
+    check(recovery.turboOffRequired && recovery.needs_recovery() && recovery.can_turbo_off(true, false));
     recovery.completed_action(ManualAction::TurboOff, {0, 0});
-    check(!recovery.turboOffRequired && !recovery.needs_recovery());
+    check(!recovery.turboActive && !recovery.turboOffRequired && !recovery.needs_exit_restore());
     check(recovery.can_boost(true, false) && recovery.can_turbo(true, false));
-    check(!recovery.can_retry_turbo_off(true, false));
 
-    recovery.requested_action(ManualAction::TurboExperiment);
-    recovery.completed_action(ManualAction::TurboExperiment, {5, 0});
-    check(!recovery.turboOffRequired); // Failed Turbo On still recovered via accepted Turbo Off.
+    // Failed TurboOn requires TurboOff recovery.
+    recovery.completed_action(ManualAction::TurboOn, {5, 0});
+    check(!recovery.turboActive && recovery.turboOffRequired && recovery.can_retry_turbo_off(true, false));
+    recovery.completed_action(ManualAction::TurboOff, {0, 0});
+    check(!recovery.needs_recovery());
 
-    // Visual RPM bar ratio clamping (never displayed as a fan percentage).
+    // QuietPolicy (<50 C enter, >=55 C exit, missing sensor safety).
+    QuietPolicy quiet;
+    check(quiet.evaluate(false, false, 40.0, 38.0) == QuietDecision::StayOff);
+    check(quiet.evaluate(true, false, std::nullopt, std::nullopt) == QuietDecision::StayOff);
+    check(quiet.evaluate(true, true, std::nullopt, std::nullopt) == QuietDecision::ExitToNormalNoSensor);
+    check(quiet.evaluate(true, false, 48.0, 44.0) == QuietDecision::EngageQuiet);
+    check(quiet.evaluate(true, false, 50.0, 44.0) == QuietDecision::StayOff);
+    check(quiet.evaluate(true, false, 45.0, 52.0) == QuietDecision::StayOff); // Hottest GPU blocks engage.
+    check(quiet.evaluate(true, true, 52.0, 48.0) == QuietDecision::HoldQuiet); // Hysteresis band holds.
+    check(quiet.evaluate(true, true, 55.0, 48.0) == QuietDecision::ExitToNormalHot);
+    check(quiet.evaluate(true, true, 45.0, 56.0) == QuietDecision::ExitToNormalHot);
+
+    // TelemetryStats Min/Max recording and reset.
+    TelemetryStats stats;
+    check(!stats.fan1.has_values() && !stats.cpu.has_values());
+    stats.fan1.record(2600u);
+    stats.fan1.record(2100u);
+    stats.fan1.record(3400u);
+    check(stats.fan1.has_values() && *stats.fan1.minValue == 2100u && *stats.fan1.maxValue == 3400u);
+    stats.cpu.record(52.5);
+    stats.cpu.record(41.0);
+    stats.cpu.record(68.5);
+    check(stats.cpu.has_values() && *stats.cpu.minValue == 41.0 && *stats.cpu.maxValue == 68.5);
+    stats.reset();
+    check(!stats.fan1.has_values() && !stats.cpu.has_values());
+
+    // Visual bar ratios.
     check(std::abs(rpm_bar_ratio(0u) - 0.0) < 1e-9);
     check(std::abs(rpm_bar_ratio(2000u, 4000u) - 0.5) < 1e-9);
     check(std::abs(rpm_bar_ratio(6000u, 4000u) - 1.0) < 1e-9);
     check(std::abs(rpm_bar_ratio(2600u, 0u) - 0.0) < 1e-9);
+    check(std::abs(temp_bar_ratio(30.0) - 0.0) < 1e-9);
+    check(std::abs(temp_bar_ratio(95.0) - 1.0) < 1e-9);
+    check(std::abs(temp_bar_ratio(110.0) - 1.0) < 1e-9);
 
     SessionHistory history;
     check(history.entries().empty());
@@ -87,6 +112,6 @@ int main() {
     check(history.entries().size() == 50 && history.entries().back().size() == 600);
 
     if (failures) std::cout << "Manual sequence tests failed\n";
-    else std::cout << checks << " manual sequence/recovery/history checks passed\n";
+    else std::cout << checks << " manual sequence/recovery/quiet/stats/history checks passed\n";
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

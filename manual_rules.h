@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,6 +15,7 @@ enum class ManualAction {
     Normal,
     DustBoost,
     TurboExperiment,
+    TurboOn,
     TurboOff
 };
 
@@ -25,15 +27,21 @@ struct ManualOutcome {
 struct ManualRecovery {
     bool normalRequired = false;
     bool turboOffRequired = false;
+    bool turboActive = false;
 
     bool needs_recovery() const { return normalRequired || turboOffRequired; }
+    bool needs_exit_restore() const { return turboActive || turboOffRequired || normalRequired; }
 
     bool can_boost(bool eligible, bool active) const {
-        return eligible && !active && !needs_recovery();
+        return eligible && !active && !needs_recovery() && !turboActive;
     }
 
     bool can_turbo(bool eligible, bool active) const {
-        return eligible && !active && !needs_recovery();
+        return eligible && !active && !needs_recovery() && !turboActive;
+    }
+
+    bool can_turbo_off(bool eligible, bool active) const {
+        return eligible && !active && (turboActive || turboOffRequired);
     }
 
     bool can_retry_turbo_off(bool eligible, bool active) const {
@@ -54,10 +62,94 @@ struct ManualRecovery {
     }
 
     void completed_action(ManualAction action, const ManualOutcome& result) {
-        if (action == ManualAction::DustBoost) normalRequired = result.restoreError != 0;
-        else if (action == ManualAction::Normal) normalRequired = result.requestedError != 0;
-        else if (action == ManualAction::TurboExperiment) turboOffRequired = result.restoreError != 0;
-        else if (action == ManualAction::TurboOff) turboOffRequired = result.requestedError != 0;
+        if (action == ManualAction::DustBoost) {
+            normalRequired = result.restoreError != 0;
+        } else if (action == ManualAction::Normal) {
+            normalRequired = result.requestedError != 0;
+        } else if (action == ManualAction::TurboExperiment) {
+            turboOffRequired = result.restoreError != 0;
+            if (!turboOffRequired) turboActive = false;
+        } else if (action == ManualAction::TurboOn) {
+            if (result.requestedError == 0) {
+                turboActive = true;
+                turboOffRequired = false;
+            } else {
+                turboActive = false;
+                turboOffRequired = true;
+            }
+        } else if (action == ManualAction::TurboOff) {
+            if (result.requestedError == 0) {
+                turboActive = false;
+                turboOffRequired = false;
+            } else {
+                turboOffRequired = true;
+            }
+        }
+    }
+};
+
+template<class T>
+struct MinMax {
+    std::optional<T> minValue;
+    std::optional<T> maxValue;
+
+    void record(T value) {
+        if (!minValue || value < *minValue) minValue = value;
+        if (!maxValue || value > *maxValue) maxValue = value;
+    }
+
+    void reset() {
+        minValue.reset();
+        maxValue.reset();
+    }
+
+    bool has_values() const { return minValue.has_value() && maxValue.has_value(); }
+};
+
+struct TelemetryStats {
+    MinMax<unsigned> fan1;
+    MinMax<unsigned> fan2;
+    MinMax<double> cpu;
+    MinMax<double> gpu;
+
+    void reset() {
+        fan1.reset();
+        fan2.reset();
+        cpu.reset();
+        gpu.reset();
+    }
+};
+
+enum class QuietDecision {
+    StayOff,
+    HoldQuiet,
+    EngageQuiet,
+    ExitToNormalHot,
+    ExitToNormalNoSensor
+};
+
+struct QuietPolicy {
+    double enterBelowC = 50.0;
+    double exitAtOrAboveC = 55.0;
+
+    static std::optional<double> hottest_temp(std::optional<double> cpu, std::optional<double> gpu) {
+        if (cpu && gpu) return (*cpu >= *gpu) ? cpu : gpu;
+        return cpu ? cpu : gpu;
+    }
+
+    QuietDecision evaluate(bool enabled, bool currentlyQuiet,
+                           std::optional<double> cpu, std::optional<double> gpu) const {
+        if (!enabled) return QuietDecision::StayOff;
+        const auto hottest = hottest_temp(cpu, gpu);
+        if (!hottest) {
+            return currentlyQuiet ? QuietDecision::ExitToNormalNoSensor : QuietDecision::StayOff;
+        }
+        if (currentlyQuiet) {
+            if (*hottest >= exitAtOrAboveC) return QuietDecision::ExitToNormalHot;
+            return QuietDecision::HoldQuiet;
+        }
+        if (*hottest < enterBelowC) return QuietDecision::EngageQuiet;
+        return QuietDecision::StayOff;
     }
 };
 
@@ -75,6 +167,12 @@ public:
 inline double rpm_bar_ratio(unsigned rpm, unsigned referenceMax = 4000u) {
     if (referenceMax == 0u) return 0.0;
     const double ratio = static_cast<double>(rpm) / static_cast<double>(referenceMax);
+    return (std::clamp)(ratio, 0.0, 1.0);
+}
+
+inline double temp_bar_ratio(double celsius, double minC = 30.0, double maxC = 95.0) {
+    if (maxC <= minC) return 0.0;
+    const double ratio = (celsius - minC) / (maxC - minC);
     return (std::clamp)(ratio, 0.0, 1.0);
 }
 
