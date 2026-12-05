@@ -671,7 +671,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.3",
+                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.4",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
