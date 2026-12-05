@@ -1,10 +1,13 @@
 #pragma once
 #include <windows.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
 #include <wbemidl.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cwctype>
 #include <iomanip>
 #include <optional>
 #include <sstream>
@@ -12,8 +15,11 @@
 #include "diagnostic_rules.h"
 
 namespace companion {
+enum class GpuPowerState { Unknown, Awake, Asleep };
+
 struct SensorResult {
     std::optional<double> cpu, gpu;
+    bool gpuAsleep = false;
     std::wstring gpuSource, monitorStatus, nvmlStatus, nvapiStatus;
 };
 
@@ -247,9 +253,51 @@ inline void inspect_nvapi(SensorResult& sensors) {
         L"NVAPI device enumeration failed (code " + std::to_wstring(enumerated) + L")";
 }
 
-inline SensorResult read_readonly_sensors() {
+inline GpuPowerState nvidia_gpu_power_state() {
+    static constexpr GUID DisplayClass{
+        0x4d36e968u, 0xe325u, 0x11ceu, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    const HDEVINFO devices = SetupDiGetClassDevsW(&DisplayClass, nullptr, nullptr, DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE) return GpuPowerState::Unknown;
+    GpuPowerState state = GpuPowerState::Unknown;
+    for (DWORD index = 0; index < 32; ++index) {
+        SP_DEVINFO_DATA info{};
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(devices, index, &info)) break;
+        wchar_t hwIds[1024]{};
+        DWORD kind = 0, bytes = 0;
+        if (!SetupDiGetDeviceRegistryPropertyW(devices, &info, SPDRP_HARDWAREID, &kind,
+            reinterpret_cast<BYTE*>(hwIds), sizeof(hwIds) - sizeof(wchar_t), &bytes))
+            continue;
+        const std::size_t chars = (std::min)(static_cast<std::size_t>(bytes / sizeof(wchar_t)), std::size_t{1023});
+        std::wstring lowerIds(hwIds, chars);
+        for (auto& ch : lowerIds) ch = static_cast<wchar_t>(std::towlower(ch));
+        if (lowerIds.find(L"ven_10de") == std::wstring::npos) continue;
+
+        CM_POWER_DATA power{};
+        DWORD powerBytes = 0;
+        if (SetupDiGetDeviceRegistryPropertyW(devices, &info, SPDRP_DEVICE_POWER_DATA, nullptr,
+            reinterpret_cast<BYTE*>(&power), sizeof(power), &powerBytes) &&
+            powerBytes >= sizeof(CM_POWER_DATA)) {
+            if (power.PD_MostRecentPowerState == PowerDeviceD0) {
+                state = GpuPowerState::Awake;
+                break;
+            }
+            state = GpuPowerState::Asleep;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    return state;
+}
+
+inline SensorResult read_readonly_sensors(bool allowGpuWake = false) {
     SensorResult sensors;
     inspect_monitor(sensors);
+    if (!allowGpuWake && nvidia_gpu_power_state() == GpuPowerState::Asleep) {
+        sensors.gpuAsleep = true;
+        sensors.nvmlStatus = L"Skipped; NVIDIA GPU is asleep (Optimus D3)";
+        sensors.nvapiStatus = L"Skipped; NVIDIA GPU is asleep (Optimus D3)";
+        return sensors;
+    }
     inspect_nvml(sensors);
     inspect_nvapi(sensors);
     return sensors;

@@ -43,6 +43,7 @@ constexpr COLORREF AccentRed = RGB(248, 113, 113);
 struct TelemetrySnapshot {
     std::optional<unsigned> fan1, fan2;
     std::optional<double> cpu, gpu;
+    bool gpuAsleep = false;
     std::wstring gpuSource;
     HRESULT rpmError = S_OK;
     bool queried = false;
@@ -223,9 +224,10 @@ DWORD WINAPI telemetry_worker(void*) {
     snapshot->fan1 = fans.first;
     snapshot->fan2 = fans.second;
     snapshot->rpmError = fans.error;
-    const auto sensors = companion::read_readonly_sensors();
+    const auto sensors = companion::read_readonly_sensors(false);
     snapshot->cpu = sensors.cpu;
     snapshot->gpu = sensors.gpu;
+    snapshot->gpuAsleep = sensors.gpuAsleep;
     snapshot->gpuSource = sensors.gpuSource;
     snapshot->queried = true;
     if (appClosing.load() || !mainWindow || !PostMessageW(mainWindow, TelemetryUpdated, 0, reinterpret_cast<LPARAM>(snapshot))) {
@@ -350,6 +352,7 @@ unsigned send_turbo(unsigned enable) {
 struct Request {
     companion::ManualAction action;
     companion::ManualOutcome outcome;
+    bool silent = false;
 };
 
 struct CommandResult {
@@ -357,19 +360,21 @@ struct CommandResult {
     unsigned mode;
     unsigned error;
     ULONGLONG milliseconds;
+    bool silent = false;
 };
 
 DWORD WINAPI worker(void* parameter) {
     auto* request = static_cast<Request*>(parameter);
     const auto action = request->action;
+    const bool silent = request->silent;
     const bool isTurbo = action == companion::ManualAction::TurboOn ||
                          action == companion::ManualAction::TurboOff ||
                          action == companion::ManualAction::TurboExperiment;
-    auto send = [action, isTurbo](unsigned mode) {
-        PostMessageW(mainWindow, PhaseChanged, mode, static_cast<LPARAM>(action));
+    auto send = [action, isTurbo, silent](unsigned mode) {
+        if (!silent) PostMessageW(mainWindow, PhaseChanged, mode, static_cast<LPARAM>(action));
         const ULONGLONG began = GetTickCount64();
         const unsigned error = isTurbo ? send_turbo(mode) : send_mode(mode);
-        auto* result = new CommandResult{action, mode, error, GetTickCount64() - began};
+        auto* result = new CommandResult{action, mode, error, GetTickCount64() - began, silent};
         if (!PostMessageW(mainWindow, CommandFinished, 0, reinterpret_cast<LPARAM>(result))) delete result;
         return error;
     };
@@ -412,7 +417,7 @@ void buttons() {
     }
 }
 
-void start_action(companion::ManualAction action) {
+void start_action(companion::ManualAction action, bool silent = false) {
     if (!eligible || active) return;
     if (action == companion::ManualAction::DustBoost && !recovery.can_boost(eligible, active)) return;
     if (action == companion::ManualAction::TurboOn && !recovery.can_turbo(eligible, active)) return;
@@ -427,18 +432,21 @@ void start_action(companion::ManualAction action) {
     ResetEvent(stopEvent);
     auto request = std::make_unique<Request>();
     request->action = action;
+    request->silent = silent;
     active = true;
     activeAction = action;
-    buttons();
+    if (!silent) buttons();
 
-    if (action == companion::ManualAction::TurboOn) {
-        status(L"Enabling sustained Turbo (GameZone SetFanCooling = 1)\u2026");
-    } else if (action == companion::ManualAction::TurboOff) {
-        status(L"Disabling Turbo (GameZone SetFanCooling = 0)\u2026");
-    } else if (action == companion::ManualAction::DustBoost) {
-        status(L"Sending EnergyDrv Boost (3s). Normal follows automatically.");
-    } else {
-        status(L"Sending EnergyDrv Normal cooling request\u2026");
+    if (!silent) {
+        if (action == companion::ManualAction::TurboOn) {
+            status(L"Enabling sustained Turbo (GameZone SetFanCooling = 1)\u2026");
+        } else if (action == companion::ManualAction::TurboOff) {
+            status(L"Disabling Turbo (GameZone SetFanCooling = 0)\u2026");
+        } else if (action == companion::ManualAction::DustBoost) {
+            status(L"Sending EnergyDrv Boost (3s). Normal follows automatically.");
+        } else {
+            status(L"Sending EnergyDrv Normal cooling request\u2026");
+        }
     }
 
     HANDLE thread = CreateThread(nullptr, 0, worker, request.get(), 0, nullptr);
@@ -459,8 +467,11 @@ void evaluate_quiet_policy() {
     const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu);
     if (decision == companion::QuietDecision::EngageQuiet) {
         quietEngaged = true;
-        record(L"Quiet engaged (" + format_temp(*hottest) + L" < 50.0 \u00B0C): requesting Normal settle.");
-        start_action(companion::ManualAction::Normal);
+        record(L"Quiet engaged (" + format_temp(*hottest) + L" < 50.0 \u00B0C): holding Normal settle.");
+        start_action(companion::ManualAction::Normal, false);
+    } else if (decision == companion::QuietDecision::HoldQuiet) {
+        // Re-send Normal silently every telemetry cycle so Fan 1 stays settled while below 55 C.
+        start_action(companion::ManualAction::Normal, true);
     } else if (decision == companion::QuietDecision::ExitToNormalHot) {
         quietEngaged = false;
         record(L"Quiet paused (" + format_temp(*hottest) + L" >= 55.0 \u00B0C): firmware Auto resumed.");
@@ -657,7 +668,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4",
+                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.1",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -711,7 +722,11 @@ void paint_window(HWND window) {
     const auto [f1Text, f1Col] = rpmVal(lastTelemetry.fan1);
     const auto [f2Text, f2Col] = rpmVal(lastTelemetry.fan2);
     const auto [cpuText, cpuCol] = tempVal(lastTelemetry.cpu);
-    const auto [gpuText, gpuCol] = tempVal(lastTelemetry.gpu);
+    auto [gpuText, gpuCol] = tempVal(lastTelemetry.gpu);
+    if (!smokeTest && lastTelemetry.queried && !lastTelemetry.gpu && lastTelemetry.gpuAsleep) {
+        gpuText = L"Asleep (--)";
+        gpuCol = TextSecondary;
+    }
 
     std::wstring f1Foot = stats.fan1.has_values()
         ? (L"Min " + std::to_wstring(*stats.fan1.minValue) + L" \u00B7 Max " + std::to_wstring(*stats.fan1.maxValue) + L" RPM")
@@ -724,9 +739,10 @@ void paint_window(HWND window) {
         : L"Requires LibreHardwareMonitor WMI";
     std::wstring gpuFoot = stats.gpu.has_values()
         ? (L"Min " + format_temp_short(*stats.gpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.gpu.maxValue) +
-           (lastTelemetry.gpuSource.find(L"NVML") != std::wstring::npos ? L" \u00B7 NVML"
-           : (lastTelemetry.gpuSource.find(L"NVAPI") != std::wstring::npos ? L" \u00B7 NVAPI" : L" \u00B7 LHM")))
-        : L"NVIDIA NVML / NVAPI or LHM";
+           (lastTelemetry.gpuAsleep ? L" \u00B7 Asleep"
+           : (lastTelemetry.gpuSource.find(L"NVML") != std::wstring::npos ? L" \u00B7 NVML"
+           : (lastTelemetry.gpuSource.find(L"NVAPI") != std::wstring::npos ? L" \u00B7 NVAPI" : L" \u00B7 LHM"))))
+        : (lastTelemetry.gpuAsleep ? L"Optimus D3 \u00B7 kept off" : L"NVIDIA NVML / NVAPI or LHM");
 
     draw_metric_card(dc, window, rFan1, L"FAN 1 \u00B7 FIRMWARE RPM", f1Text, f1Col,
         lastTelemetry.fan1 ? companion::rpm_bar_ratio(*lastTelemetry.fan1) : 0.0, fanBar, f1Foot);
@@ -936,18 +952,20 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         recovery.completed_action(action, result);
 
         if (finalError == 0) {
-            if (action == companion::ManualAction::TurboOn) {
-                status(L"Turbo ON (SetFanCooling = 1). Click Turbo: ON to turn off, or Exit to auto-restore.");
-            } else if (action == companion::ManualAction::TurboOff) {
-                status(L"Turbo OFF (SetFanCooling = 0). Returned to firmware cooling.");
-            } else if (action == companion::ManualAction::DustBoost) {
-                status(result.requestedError == 0
-                    ? L"Driver accepted Boost and subsequent Normal."
-                    : L"Boost failed (" + error_text(result.requestedError) + L"). Subsequent Normal was accepted.");
-            } else {
-                status(quietEngaged
-                    ? L"Quiet active (<50 \u00B0C): Normal settle accepted. Releases automatically at 55 \u00B0C."
-                    : L"Driver accepted Normal cooling.");
+            if (!request->silent) {
+                if (action == companion::ManualAction::TurboOn) {
+                    status(L"Turbo ON (SetFanCooling = 1). Click Turbo: ON to turn off, or Exit to auto-restore.");
+                } else if (action == companion::ManualAction::TurboOff) {
+                    status(L"Turbo OFF (SetFanCooling = 0). Returned to firmware cooling.");
+                } else if (action == companion::ManualAction::DustBoost) {
+                    status(result.requestedError == 0
+                        ? L"Driver accepted Boost and subsequent Normal."
+                        : L"Boost failed (" + error_text(result.requestedError) + L"). Subsequent Normal was accepted.");
+                } else {
+                    status(quietEngaged
+                        ? L"Quiet active (<50 \u00B0C): holding Normal settle. Releases automatically at 55 \u00B0C."
+                        : L"Driver accepted Normal cooling.");
+                }
             }
         } else {
             const bool turboFail = action == companion::ManualAction::TurboOn ||
@@ -963,7 +981,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         }
         buttons();
         update_tip();
-        if (should_poll_telemetry()) request_telemetry_refresh();
+        if (!request->silent && should_poll_telemetry()) request_telemetry_refresh();
         if (closeAfter && finalError == 0) {
             if (recovery.turboActive || recovery.turboOffRequired) start_action(companion::ManualAction::TurboOff);
             else if (recovery.normalRequired) start_action(companion::ManualAction::Normal);
@@ -1013,6 +1031,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case CommandFinished: {
         std::unique_ptr<CommandResult> result(reinterpret_cast<CommandResult*>(lparam));
         KillTimer(window, PendingTimer);
+        if (result->silent && result->error == 0) return 0;
         const bool isTurbo = result->action == companion::ManualAction::TurboOn ||
                              result->action == companion::ManualAction::TurboOff ||
                              result->action == companion::ManualAction::TurboExperiment;
