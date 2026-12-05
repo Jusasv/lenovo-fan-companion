@@ -728,7 +728,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & 3-stage Auto \u00B7 Preview 0.5",
+                            : L"Manual cooling & 3-stage Auto \u00B7 v0.5.1",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -1328,7 +1328,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return smokeTest ? 2 : 0;
     }
 
-    appIcon = make_icon();
+    appIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    if (!appIcon) appIcon = make_icon();
     WNDCLASSW type{};
     type.hInstance = instance;
     type.lpfnWndProc = procedure;

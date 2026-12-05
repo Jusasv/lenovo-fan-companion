@@ -1,17 +1,18 @@
-# v0.5.0 — Dark UI, Live Telemetry, Sustained Turbo & 3-Stage Auto
+# v0.5.1 — Embedded App Icon, Dark UI, Live Telemetry & 3-Stage Auto
 
 A lightweight, self-contained native Windows x64 tray companion for the **Lenovo IdeaPad Y700-15ISK (`80NV` / BIOS `CDCN54WW`)**, tested on Windows 11 25H2 with Lenovo ACPI driver `15.10.28.170`. Controls remain safely restricted to `80NV / CDCN54WW`.
 
 ## Downloads
 
-- **`LenovoFanCompanion-0.5.0-windows-x64.zip`** — tray & cooling app (`LenovoFanManual.exe`).
-- **`LenovoFanCompanion-diagnostics-0.5.0-windows-x64.zip`** — read-only hardware/sensor scanner (`LenovoFanCompanion.exe`).
+- **`LenovoFanCompanion-0.5.1-windows-x64.zip`** — tray & cooling app (`LenovoFanManual.exe`).
+- **`LenovoFanCompanion-diagnostics-0.5.1-windows-x64.zip`** — read-only hardware/sensor scanner (`LenovoFanCompanion.exe`).
 - **`SHA256SUMS.txt`** — SHA-256 checksums for both archives (verifies file integrity; binaries are unsigned).
 
 Requires the existing Lenovo ACPI virtual power driver (`EnergyDrv`) and administrator approval. No Electron, .NET, WebView2, background monitor apps, or bundled kernel drivers are required.
 
 ## Highlights
 
+- **Embedded multi-resolution app icon** — custom anti-aliased dark slate/teal fan icon (`16×16` to `256×256`) compiled directly into `LenovoFanManual.exe` and `LenovoFanCompanion.exe` for Explorer, Desktop, Taskbar, and Tray.
 - **Modern dark native Win32 UI** — double-buffered GDI rendering, dark title bar, dark scrollbar, and 2×2 telemetry cards while keeping the native lightweight memory/CPU footprint.
 - **Live telemetry & Min/Max tracking** — Fan 1 & Fan 2 firmware RPM (GameZone WMI), live thermal reading (LibreHardwareMonitor WMI when running, with automatic fallback to native Win32 PDH `ACPI TZ00` on verified Y700), and **Reset Min/Max**.
 - **Optimus-safe GPU detection** — checks the NVIDIA adapter's Windows power state (`D0` vs `D3`) before calling NVML/NVAPI so an asleep GTX 960M stays off (`Asleep (--)`) and is never woken by polling.

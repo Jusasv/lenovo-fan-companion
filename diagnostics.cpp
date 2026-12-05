@@ -600,7 +600,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     type.lpfnWndProc = window_proc;
     type.hInstance = instance;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    type.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    if (!type.hIcon) type.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     type.lpszClassName = L"LenovoFanCompanion.Diagnostics";
     if (!RegisterClassW(&type)) return 1;
     HWND window = CreateWindowExW(0, type.lpszClassName, L"Lenovo Fan Companion \u2014 Diagnostics",
