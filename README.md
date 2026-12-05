@@ -1,16 +1,17 @@
 # Lenovo Fan Companion
 
-A small native Windows tray app for manual cooling requests on the Lenovo IdeaPad Y700.
-
-**Public preview — tested on one Y700 configuration.** This is a manual utility, with no automatic cooling profiles or sustained Boost.
+A lightweight, native Windows C++17 tray app for cooling control and live telemetry on the **Lenovo IdeaPad Y700-15ISK (`80NV` / BIOS `CDCN54WW`)**.
 
 ## Download and run
 
-Download the **Windows x64 tray ZIP** from [preview 0.2](https://github.com/Jusasv/lenovo-fan-companion/releases/tag/v0.2.0-preview.1), extract it, and open `LenovoFanManual.exe`. Administrator approval is required to use the existing Lenovo driver. Opening the app sends no fan commands.
+Download **`LenovoFanCompanion-0.5.0-windows-x64.zip`** from [v0.5.0](https://github.com/Jusasv/lenovo-fan-companion/releases/tag/v0.5.0), extract it, and open `LenovoFanManual.exe`. Administrator approval is required to access the existing Lenovo ACPI driver and GameZone WMI provider. Opening the app sends no fan commands.
 
-- **Normal cooling:** sends one Normal request. The initial tester observed the fans reduce speed after this request.
-- **Boost test (3 sec):** sends one Boost/dust-removal request, waits up to three seconds after driver completion, then attempts Normal. **Stop test** ends that waiting period early.
-- **Tray access:** Close hides the window. Click the fan icon to reopen it, or right-click for controls and **Exit**.
+- **Live telemetry & Min/Max:** Fan 1 & Fan 2 firmware RPM (GameZone WMI), live temperature (LibreHardwareMonitor WMI or self-contained Y700 `ACPI TZ00` via native PDH), and Optimus-safe GPU status (`Asleep (--)` when the dGPU is in D3, never waking it).
+- **Normal:** sends one EnergyDrv Normal request (or turns Turbo off if active).
+- **Turbo: OFF / ON:** sustained cooling via Lenovo GameZone `SetFanCooling(1)` / `SetFanCooling(0)` (ramps both fans over 4000 RPM steadily without dust-removal cycling). Auto-restores OFF on Exit or Sleep.
+- **Auto mode (3-stage):** Quiet (`< 50 °C` default, holds Fan 1 ~1000 RPM) → Firmware Auto → Auto-Turbo (`≥ 80 °C` default), with adjustable `-`/`+` thresholds saved in `HKCU\Software\LenovoFanCompanion`, hysteresis, and automatic sensor-loss fallback.
+- **Boost (3s):** optional short EnergyDrv dust-removal test that restores Normal automatically.
+- **Tray access:** Close hides the window (pausing polling completely when Auto is off). Click the fan icon to reopen, or right-click for controls and **Exit**.
 
 See [TRAY_GUIDE.md](TRAY_GUIDE.md) for everyday use and [MANUAL_TEST.md](MANUAL_TEST.md) for test scope and recovery limitations. The separate diagnostics ZIP contains `LenovoFanCompanion.exe`, which scans driver/sensor availability without changing fan settings; see [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
@@ -24,7 +25,7 @@ The executable is unsigned. Windows security may block it on some systems; do no
 | BIOS | CDCN54WW |
 | OS | Windows 11 25H2 |
 | Lenovo ACPI driver | 15.10.28.170 |
-| Manual behavior | Normal reduced fan speed; short manual test reported to behave as expected |
+| Manual & Auto behavior | Normal/Quiet holds Fan 1 at ~1000 RPM; sustained Turbo (`SetFanCooling`) ramps both fans >4000 RPM without cycling; 3-stage Auto verified with TS Bench; Optimus GPU stays `Asleep (--)` |
 | Tray behavior | User confirmed hide and reopen work |
 
 Controls are deliberately restricted to **80NV / CDCN54WW**. Other Y700 variants, BIOS versions and Lenovo models are unverified. This name leaves room for future models; it does not imply general Lenovo support.
