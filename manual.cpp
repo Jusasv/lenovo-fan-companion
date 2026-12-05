@@ -44,6 +44,7 @@ struct TelemetrySnapshot {
     std::optional<unsigned> fan1, fan2;
     std::optional<double> cpu, gpu;
     bool gpuAsleep = false;
+    bool cpuIsAcpiTz00 = false;
     std::wstring gpuSource;
     HRESULT rpmError = S_OK;
     bool queried = false;
@@ -224,10 +225,12 @@ DWORD WINAPI telemetry_worker(void*) {
     snapshot->fan1 = fans.first;
     snapshot->fan2 = fans.second;
     snapshot->rpmError = fans.error;
-    const auto sensors = companion::read_readonly_sensors(false);
+    const bool verifiedY700 = companion::manual_target(detectedModel, detectedBios);
+    const auto sensors = companion::read_readonly_sensors(false, verifiedY700);
     snapshot->cpu = sensors.cpu;
     snapshot->gpu = sensors.gpu;
     snapshot->gpuAsleep = sensors.gpuAsleep;
+    snapshot->cpuIsAcpiTz00 = sensors.cpuIsAcpiTz00;
     snapshot->gpuSource = sensors.gpuSource;
     snapshot->queried = true;
     if (appClosing.load() || !mainWindow || !PostMessageW(mainWindow, TelemetryUpdated, 0, reinterpret_cast<LPARAM>(snapshot))) {
@@ -668,7 +671,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.1",
+                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.2",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -734,9 +737,11 @@ void paint_window(HWND window) {
     std::wstring f2Foot = stats.fan2.has_values()
         ? (L"Min " + std::to_wstring(*stats.fan2.minValue) + L" \u00B7 Max " + std::to_wstring(*stats.fan2.maxValue) + L" RPM")
         : L"Live while open \u00B7 paused in tray";
+    const wchar_t* cpuTitle = lastTelemetry.cpuIsAcpiTz00 ? L"THERMAL ZONE \u00B7 ACPI TZ00" : L"CPU TEMPERATURE";
+    const wchar_t* cpuSourceTag = lastTelemetry.cpuIsAcpiTz00 ? L" \u00B7 ACPI TZ00" : L" \u00B7 LHM WMI";
     std::wstring cpuFoot = stats.cpu.has_values()
-        ? (L"Min " + format_temp_short(*stats.cpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.cpu.maxValue) + L" \u00B7 LHM WMI")
-        : L"Requires LibreHardwareMonitor WMI";
+        ? (L"Min " + format_temp_short(*stats.cpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.cpu.maxValue) + cpuSourceTag)
+        : L"LHM WMI or Y700 ACPI TZ00";
     std::wstring gpuFoot = stats.gpu.has_values()
         ? (L"Min " + format_temp_short(*stats.gpu.minValue) + L" \u00B7 Max " + format_temp_short(*stats.gpu.maxValue) +
            (lastTelemetry.gpuAsleep ? L" \u00B7 Asleep"
@@ -748,7 +753,7 @@ void paint_window(HWND window) {
         lastTelemetry.fan1 ? companion::rpm_bar_ratio(*lastTelemetry.fan1) : 0.0, fanBar, f1Foot);
     draw_metric_card(dc, window, rFan2, L"FAN 2 \u00B7 FIRMWARE RPM", f2Text, f2Col,
         lastTelemetry.fan2 ? companion::rpm_bar_ratio(*lastTelemetry.fan2) : 0.0, fanBar, f2Foot);
-    draw_metric_card(dc, window, rCpu, L"CPU TEMPERATURE", cpuText, cpuCol,
+    draw_metric_card(dc, window, rCpu, cpuTitle, cpuText, cpuCol,
         lastTelemetry.cpu ? companion::temp_bar_ratio(*lastTelemetry.cpu) : 0.0,
         lastTelemetry.cpu ? temp_color(*lastTelemetry.cpu) : BarTrack, cpuFoot);
     draw_metric_card(dc, window, rGpu, L"GPU TEMPERATURE", gpuText, gpuCol,

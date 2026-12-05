@@ -104,6 +104,13 @@ int main() {
     check(std::abs(temp_bar_ratio(95.0) - 1.0) < 1e-9);
     check(std::abs(temp_bar_ratio(110.0) - 1.0) < 1e-9);
 
+    // Tenths-of-Kelvin conversion (ACPI TZ00).
+    const auto tzValid = tenths_kelvin_to_celsius(3172u);
+    check(tzValid.has_value() && std::abs(*tzValid - 44.05) < 1e-6);
+    check(!tenths_kelvin_to_celsius(0u));
+    check(!tenths_kelvin_to_celsius(2731u)); // <= 0 C rejected.
+    check(!tenths_kelvin_to_celsius(4500u)); // > 125 C rejected.
+
     SessionHistory history;
     check(history.entries().empty());
     for (int index = 0; index < 55; ++index) history.add(std::to_wstring(index));

@@ -176,6 +176,12 @@ inline double temp_bar_ratio(double celsius, double minC = 30.0, double maxC = 9
     return (std::clamp)(ratio, 0.0, 1.0);
 }
 
+inline std::optional<double> tenths_kelvin_to_celsius(unsigned tenthsKelvin) {
+    const double celsius = static_cast<double>(tenthsKelvin) / 10.0 - 273.15;
+    if (celsius <= 0.0 || celsius > 125.0) return std::nullopt;
+    return celsius;
+}
+
 template<class Send, class Wait>
 ManualOutcome manual_sequence(bool boost, Send send, Wait wait) {
     ManualOutcome result;
