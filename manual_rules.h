@@ -153,6 +153,72 @@ struct QuietPolicy {
     }
 };
 
+enum class AutoStage {
+    FirmwareAuto,
+    Quiet,
+    Turbo
+};
+
+enum class AutoDecision {
+    Hold,
+    EngageQuiet,
+    PulseQuiet,
+    ReleaseQuietHot,
+    EngageTurbo,
+    ReleaseTurboCool,
+    FallbackNoSensor
+};
+
+struct AutoThresholds {
+    int quietEnterC = 50;
+    int turboEnterC = 80;
+
+    static constexpr int MinQuietC = 35;
+    static constexpr int MaxQuietC = 65;
+    static constexpr int MinTurboC = 68;
+    static constexpr int MaxTurboC = 92;
+    static constexpr int QuietHysteresisC = 5;
+    static constexpr int TurboHysteresisC = 6;
+
+    void clamp() {
+        quietEnterC = (std::clamp)(quietEnterC, MinQuietC, MaxQuietC);
+        turboEnterC = (std::clamp)(turboEnterC, MinTurboC, MaxTurboC);
+        if (turboEnterC < quietEnterC + 10) turboEnterC = (std::min)(MaxTurboC, quietEnterC + 10);
+    }
+
+    int quiet_exit_c() const { return quietEnterC + QuietHysteresisC; }
+    int turbo_exit_c() const { return turboEnterC - TurboHysteresisC; }
+};
+
+struct AutoPolicy {
+    AutoThresholds thresholds;
+
+    AutoDecision evaluate(bool enabled, AutoStage current,
+                          std::optional<double> cpu, std::optional<double> gpu) const {
+        if (!enabled) return AutoDecision::Hold;
+        const auto hottest = QuietPolicy::hottest_temp(cpu, gpu);
+        if (!hottest) {
+            return current == AutoStage::FirmwareAuto ? AutoDecision::Hold : AutoDecision::FallbackNoSensor;
+        }
+        const double t = *hottest;
+        if (current == AutoStage::Turbo) {
+            if (t <= static_cast<double>(thresholds.turbo_exit_c())) return AutoDecision::ReleaseTurboCool;
+            return AutoDecision::Hold;
+        }
+        if (t >= static_cast<double>(thresholds.turboEnterC)) {
+            return AutoDecision::EngageTurbo;
+        }
+        if (current == AutoStage::Quiet) {
+            if (t >= static_cast<double>(thresholds.quiet_exit_c())) return AutoDecision::ReleaseQuietHot;
+            return AutoDecision::PulseQuiet;
+        }
+        if (t < static_cast<double>(thresholds.quietEnterC)) {
+            return AutoDecision::EngageQuiet;
+        }
+        return AutoDecision::Hold;
+    }
+};
+
 class SessionHistory {
     std::deque<std::wstring> records;
 public:

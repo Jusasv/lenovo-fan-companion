@@ -111,6 +111,32 @@ int main() {
     check(!tenths_kelvin_to_celsius(2731u)); // <= 0 C rejected.
     check(!tenths_kelvin_to_celsius(4500u)); // > 125 C rejected.
 
+    // 3-stage AutoPolicy (Quiet <-> FirmwareAuto <-> Auto-Turbo) & threshold clamping.
+    AutoPolicy autoPol;
+    autoPol.thresholds.quietEnterC = 10;
+    autoPol.thresholds.turboEnterC = 120;
+    autoPol.thresholds.clamp();
+    check(autoPol.thresholds.quietEnterC == AutoThresholds::MinQuietC);
+    check(autoPol.thresholds.turboEnterC == AutoThresholds::MaxTurboC);
+    autoPol.thresholds.quietEnterC = 65;
+    autoPol.thresholds.turboEnterC = 68;
+    autoPol.thresholds.clamp();
+    check(autoPol.thresholds.turboEnterC == 75); // Maintains >= 10 C gap.
+
+    autoPol.thresholds = {50, 80};
+    check(autoPol.evaluate(false, AutoStage::FirmwareAuto, 40.0, std::nullopt) == AutoDecision::Hold);
+    check(autoPol.evaluate(true, AutoStage::FirmwareAuto, std::nullopt, std::nullopt) == AutoDecision::Hold);
+    check(autoPol.evaluate(true, AutoStage::Quiet, std::nullopt, std::nullopt) == AutoDecision::FallbackNoSensor);
+    check(autoPol.evaluate(true, AutoStage::Turbo, std::nullopt, std::nullopt) == AutoDecision::FallbackNoSensor);
+    check(autoPol.evaluate(true, AutoStage::FirmwareAuto, 46.0, std::nullopt) == AutoDecision::EngageQuiet);
+    check(autoPol.evaluate(true, AutoStage::Quiet, 52.0, std::nullopt) == AutoDecision::PulseQuiet);
+    check(autoPol.evaluate(true, AutoStage::Quiet, 55.0, std::nullopt) == AutoDecision::ReleaseQuietHot);
+    check(autoPol.evaluate(true, AutoStage::FirmwareAuto, 65.0, std::nullopt) == AutoDecision::Hold);
+    check(autoPol.evaluate(true, AutoStage::FirmwareAuto, 80.0, std::nullopt) == AutoDecision::EngageTurbo);
+    check(autoPol.evaluate(true, AutoStage::Quiet, 82.0, std::nullopt) == AutoDecision::EngageTurbo);
+    check(autoPol.evaluate(true, AutoStage::Turbo, 76.0, std::nullopt) == AutoDecision::Hold);
+    check(autoPol.evaluate(true, AutoStage::Turbo, 74.0, std::nullopt) == AutoDecision::ReleaseTurboCool);
+
     SessionHistory history;
     check(history.entries().empty());
     for (int index = 0; index < 55; ++index) history.add(std::to_wstring(index));

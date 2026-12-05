@@ -21,6 +21,7 @@
 namespace {
 constexpr int Normal = 101, Boost = 102, Stop = 103, Open = 104, Exit = 105, Hide = 106, CopyHistory = 107;
 constexpr int HistoryEdit = 108, Turbo = 109, Quiet = 110, ResetStats = 111, RefreshTelemetry = 112;
+constexpr int QuietDec = 113, QuietInc = 114, TurboDec = 115, TurboInc = 116;
 constexpr UINT Completed = WM_APP + 1, TrayEvent = WM_APP + 2, RequestExit = WM_APP + 3;
 constexpr UINT CommandFinished = WM_APP + 4, PhaseChanged = WM_APP + 5, TelemetryUpdated = WM_APP + 6;
 constexpr UINT_PTR SmokeTimer = 1, PendingTimer = 2, TelemetryTimer = 3;
@@ -52,12 +53,14 @@ struct TelemetrySnapshot {
 
 HWND mainWindow{}, normalButton{}, turboButton{}, quietButton{}, boostButton{}, stopButton{}, historyWindow{};
 HWND hideButton{}, copyButton{}, resetButton{}, refreshButton{}, exitButton{};
+HWND quietDecBtn{}, quietIncBtn{}, turboDecBtn{}, turboIncBtn{};
 HANDLE stopEvent{};
-bool active = false, closeAfter = false, eligible = false;
-bool quietEnabled = false, quietEngaged = false;
+bool active = false, activeSilent = false, closeAfter = false, eligible = false;
+bool autoEnabled = false;
+companion::AutoStage autoStage = companion::AutoStage::FirmwareAuto;
 companion::ManualAction activeAction = companion::ManualAction::Normal;
 companion::ManualRecovery recovery;
-companion::QuietPolicy quietPolicy;
+companion::AutoPolicy autoPolicy;
 companion::TelemetryStats stats;
 companion::SessionHistory history;
 unsigned phase = 2;
@@ -194,10 +197,40 @@ HICON make_icon() {
     return icon;
 }
 
+void load_settings() {
+    if (smokeTest) return;
+    DWORD value = 0, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\LenovoFanCompanion", L"QuietEnterC",
+        RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
+        autoPolicy.thresholds.quietEnterC = static_cast<int>(value);
+    }
+    size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\LenovoFanCompanion", L"TurboEnterC",
+        RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
+        autoPolicy.thresholds.turboEnterC = static_cast<int>(value);
+    }
+    autoPolicy.thresholds.clamp();
+}
+
+void save_settings() {
+    if (smokeTest) return;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\LenovoFanCompanion", 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        const DWORD q = static_cast<DWORD>(autoPolicy.thresholds.quietEnterC);
+        const DWORD t = static_cast<DWORD>(autoPolicy.thresholds.turboEnterC);
+        RegSetValueExW(key, L"QuietEnterC", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&q), sizeof(q));
+        RegSetValueExW(key, L"TurboEnterC", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&t), sizeof(t));
+        RegCloseKey(key);
+    }
+}
+
 void update_tip() {
     std::wstring tip = L"Lenovo Fan Companion";
-    if (recovery.turboActive) tip += L" [TURBO]";
-    else if (quietEngaged) tip += L" [QUIET]";
+    if (autoEnabled && autoStage == companion::AutoStage::Turbo) tip += L" [AUTO-TURBO]";
+    else if (recovery.turboActive) tip += L" [TURBO]";
+    else if (autoEnabled && autoStage == companion::AutoStage::Quiet) tip += L" [AUTO-QUIET]";
+    else if (autoEnabled) tip += L" [AUTO]";
     if (lastTelemetry.fan1 && lastTelemetry.fan2) {
         tip += L" | " + std::to_wstring(*lastTelemetry.fan1) + L"/" + std::to_wstring(*lastTelemetry.fan2) + L" RPM";
     }
@@ -216,7 +249,7 @@ void status(const std::wstring& text) {
 
 bool should_poll_telemetry() {
     if (smokeTest || !eligible || !mainWindow || appClosing.load()) return false;
-    return IsWindowVisible(mainWindow) != FALSE || quietEnabled;
+    return IsWindowVisible(mainWindow) != FALSE || autoEnabled;
 }
 
 DWORD WINAPI telemetry_worker(void*) {
@@ -293,14 +326,14 @@ void tray_menu() {
     const UINT turboFlags = (turboOffAvail || recovery.can_turbo(eligible, active)) ? MF_ENABLED : MF_GRAYED;
     const wchar_t* turboLabel = recovery.turboOffRequired ? L"Retry Turbo Off"
                               : (recovery.turboActive ? L"Turbo: ON (turn off)" : L"Turbo: OFF (turn on)");
-    const UINT quietFlags = (eligible && !active && !recovery.needs_recovery() && !recovery.turboActive) ? MF_ENABLED : MF_GRAYED;
+    const UINT quietFlags = (eligible && !active && !recovery.needs_recovery() && (autoEnabled || !recovery.turboActive)) ? MF_ENABLED : MF_GRAYED;
     const UINT boostFlags = recovery.can_boost(eligible, active) ? MF_ENABLED : MF_GRAYED;
 
     AppendMenuW(menu, MF_STRING, Open, L"Open Lenovo Fan Companion");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | normalFlags, Normal, L"Normal cooling");
     AppendMenuW(menu, MF_STRING | turboFlags | (recovery.turboActive ? MF_CHECKED : 0u), Turbo, turboLabel);
-    AppendMenuW(menu, MF_STRING | quietFlags | (quietEnabled ? MF_CHECKED : 0u), Quiet, L"Quiet (<50 \u00B0C)");
+    AppendMenuW(menu, MF_STRING | quietFlags | (autoEnabled ? MF_CHECKED : 0u), Quiet, L"Auto mode (Quiet / Turbo)");
     AppendMenuW(menu, MF_STRING | boostFlags, Boost, L"Boost test (3 sec)");
     AppendMenuW(menu, MF_STRING | (active ? MF_ENABLED : MF_GRAYED), Stop, L"Stop test / restore");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -406,16 +439,18 @@ void buttons() {
     SetWindowTextW(turboButton, turboText);
     EnableWindow(turboButton, turboOffAvail || recovery.can_turbo(eligible, active));
 
-    const wchar_t* quietText = quietEngaged ? L"Quiet: ACTIVE"
-                             : (quietEnabled ? L"Quiet: ARMED" : L"Quiet <50\u00B0C");
-    SetWindowTextW(quietButton, quietText);
-    EnableWindow(quietButton, eligible && !active && !recovery.needs_recovery() && !recovery.turboActive);
+    const wchar_t* autoText = !autoEnabled ? L"Auto mode"
+                            : (autoStage == companion::AutoStage::Quiet ? L"Auto: QUIET"
+                            : (autoStage == companion::AutoStage::Turbo ? L"Auto: TURBO" : L"Auto: ON"));
+    SetWindowTextW(quietButton, autoText);
+    EnableWindow(quietButton, eligible && !active && !recovery.needs_recovery() && (autoEnabled || !recovery.turboActive));
 
     EnableWindow(boostButton, recovery.can_boost(eligible, active));
     EnableWindow(stopButton, active);
     if (refreshButton) EnableWindow(refreshButton, eligible && !smokeTest);
 
-    for (HWND b : {normalButton, turboButton, quietButton, boostButton, stopButton, refreshButton}) {
+    for (HWND b : {normalButton, turboButton, quietButton, boostButton, stopButton, refreshButton,
+                   quietDecBtn, quietIncBtn, turboDecBtn, turboIncBtn}) {
         if (b) InvalidateRect(b, nullptr, FALSE);
     }
 }
@@ -427,22 +462,18 @@ void start_action(companion::ManualAction action, bool silent = false) {
     if (action == companion::ManualAction::TurboExperiment && !recovery.can_turbo(eligible, active)) return;
     if (action == companion::ManualAction::TurboOff && !recovery.can_turbo_off(eligible, active)) return;
 
-    if (action == companion::ManualAction::TurboOn || action == companion::ManualAction::DustBoost) {
-        quietEnabled = false;
-        quietEngaged = false;
-    }
-
     ResetEvent(stopEvent);
     auto request = std::make_unique<Request>();
     request->action = action;
     request->silent = silent;
     active = true;
+    activeSilent = silent;
     activeAction = action;
     if (!silent) buttons();
 
     if (!silent) {
         if (action == companion::ManualAction::TurboOn) {
-            status(L"Enabling sustained Turbo (GameZone SetFanCooling = 1)\u2026");
+            status(L"Enabling Turbo (GameZone SetFanCooling = 1)\u2026");
         } else if (action == companion::ManualAction::TurboOff) {
             status(L"Disabling Turbo (GameZone SetFanCooling = 0)\u2026");
         } else if (action == companion::ManualAction::DustBoost) {
@@ -459,56 +490,74 @@ void start_action(companion::ManualAction action, bool silent = false) {
         CloseHandle(thread);
     } else {
         active = false;
+        activeSilent = false;
         buttons();
         status(L"Could not start command worker; no command sent.");
     }
 }
 
-void evaluate_quiet_policy() {
-    if (!quietEnabled || active || recovery.turboActive || recovery.needs_recovery()) return;
-    const auto decision = quietPolicy.evaluate(quietEnabled, quietEngaged, lastTelemetry.cpu, lastTelemetry.gpu);
+void evaluate_auto_policy() {
+    if (!autoEnabled || active || recovery.needs_recovery()) return;
+    const auto decision = autoPolicy.evaluate(autoEnabled, autoStage, lastTelemetry.cpu, lastTelemetry.gpu);
     const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu);
-    if (decision == companion::QuietDecision::EngageQuiet) {
-        quietEngaged = true;
-        record(L"Quiet engaged (" + format_temp(*hottest) + L" < 50.0 \u00B0C): holding Normal settle.");
+    if (decision == companion::AutoDecision::EngageQuiet) {
+        autoStage = companion::AutoStage::Quiet;
+        record(L"Auto -> Quiet (" + format_temp(*hottest) + L" < " + std::to_wstring(autoPolicy.thresholds.quietEnterC) + L" \u00B0C): holding Normal settle.");
         start_action(companion::ManualAction::Normal, false);
-    } else if (decision == companion::QuietDecision::HoldQuiet) {
-        // Re-send Normal silently every telemetry cycle so Fan 1 stays settled while below 55 C.
+    } else if (decision == companion::AutoDecision::PulseQuiet) {
         start_action(companion::ManualAction::Normal, true);
-    } else if (decision == companion::QuietDecision::ExitToNormalHot) {
-        quietEngaged = false;
-        record(L"Quiet paused (" + format_temp(*hottest) + L" >= 55.0 \u00B0C): firmware Auto resumed.");
-        status(L"Quiet paused (temp >= 55 \u00B0C). Firmware Auto active; re-arms below 50 \u00B0C.");
+    } else if (decision == companion::AutoDecision::ReleaseQuietHot) {
+        autoStage = companion::AutoStage::FirmwareAuto;
+        record(L"Auto -> Firmware Auto (" + format_temp(*hottest) + L" >= " + std::to_wstring(autoPolicy.thresholds.quiet_exit_c()) + L" \u00B0C).");
+        status(L"Auto active: firmware cooling (" + format_temp(*hottest) + L"). Quiet <" +
+               std::to_wstring(autoPolicy.thresholds.quietEnterC) + L"\u00B0C \u00B7 Turbo >=" +
+               std::to_wstring(autoPolicy.thresholds.turboEnterC) + L"\u00B0C.");
         buttons();
-    } else if (decision == companion::QuietDecision::ExitToNormalNoSensor) {
-        quietEngaged = false;
-        record(L"Quiet standby: CPU/GPU temperature unavailable.");
-        status(L"Quiet standby: no live temperature sensor available. Firmware Auto active.");
+    } else if (decision == companion::AutoDecision::EngageTurbo) {
+        autoStage = companion::AutoStage::Turbo;
+        record(L"Auto -> Turbo (" + format_temp(*hottest) + L" >= " + std::to_wstring(autoPolicy.thresholds.turboEnterC) + L" \u00B0C).");
+        start_action(companion::ManualAction::TurboOn, false);
+    } else if (decision == companion::AutoDecision::ReleaseTurboCool) {
+        autoStage = companion::AutoStage::FirmwareAuto;
+        record(L"Auto -> Firmware Auto (" + format_temp(*hottest) + L" <= " + std::to_wstring(autoPolicy.thresholds.turbo_exit_c()) + L" \u00B0C): disabling Turbo.");
+        start_action(companion::ManualAction::TurboOff, false);
+    } else if (decision == companion::AutoDecision::FallbackNoSensor) {
+        const bool wasTurbo = (autoStage == companion::AutoStage::Turbo) || recovery.turboActive;
+        autoStage = companion::AutoStage::FirmwareAuto;
+        record(L"Auto standby: no live temperature sensor; firmware Auto active.");
+        status(L"Auto standby: no live temperature sensor available. Firmware Auto active.");
         buttons();
+        if (wasTurbo) start_action(companion::ManualAction::TurboOff, false);
     }
 }
 
-void toggle_quiet() {
-    if (!eligible || active || recovery.turboActive || recovery.needs_recovery()) return;
-    quietEnabled = !quietEnabled;
-    if (!quietEnabled) {
-        quietEngaged = false;
-        record(L"Quiet (<50 \u00B0C) disabled.");
-        status(L"Quiet (<50 \u00B0C) disabled. Firmware Auto active.");
+void toggle_auto() {
+    if (!eligible || active || recovery.needs_recovery()) return;
+    if (!autoEnabled && recovery.turboActive) return;
+    autoEnabled = !autoEnabled;
+    if (!autoEnabled) {
+        const bool wasTurbo = (autoStage == companion::AutoStage::Turbo) || recovery.turboActive;
+        autoStage = companion::AutoStage::FirmwareAuto;
+        record(L"Auto mode disabled.");
+        status(L"Auto mode disabled. Firmware Auto active.");
         buttons();
         sync_telemetry_timer();
+        if (wasTurbo) start_action(companion::ManualAction::TurboOff, false);
         return;
     }
-    record(L"Quiet (<50 \u00B0C) enabled. Engages Normal settle below 50 \u00B0C; releases at 55 \u00B0C.");
+    record(L"Auto mode enabled (Quiet <" + std::to_wstring(autoPolicy.thresholds.quietEnterC) +
+           L" \u00B0C, Turbo >=" + std::to_wstring(autoPolicy.thresholds.turboEnterC) + L" \u00B0C).");
     const auto hottest = companion::QuietPolicy::hottest_temp(lastTelemetry.cpu, lastTelemetry.gpu);
     if (!hottest) {
-        status(L"Quiet armed. Waiting for a valid CPU or GPU temperature reading (LibreHardwareMonitor / NVIDIA).");
-    } else if (*hottest >= quietPolicy.enterBelowC) {
-        status(L"Quiet armed (" + format_temp(*hottest) + L"). Will settle fans once below 50.0 \u00B0C.");
+        status(L"Auto armed. Waiting for a live thermal reading.");
+    } else {
+        status(L"Auto active (" + format_temp(*hottest) + L"). Quiet <" +
+               std::to_wstring(autoPolicy.thresholds.quietEnterC) + L"\u00B0C \u00B7 Turbo >=" +
+               std::to_wstring(autoPolicy.thresholds.turboEnterC) + L"\u00B0C.");
     }
     buttons();
     sync_telemetry_timer();
-    evaluate_quiet_policy();
+    evaluate_auto_policy();
 }
 
 void draw_round_rect(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
@@ -558,11 +607,15 @@ void draw_button(const DRAWITEMSTRUCT* item) {
             text = RGB(255, 251, 235);
         }
     } else if (id == Quiet) {
-        if (quietEngaged) {
+        if (autoEnabled && autoStage == companion::AutoStage::Turbo) {
+            fill = pressed ? RGB(217, 119, 6) : RGB(180, 83, 9);
+            border = RGB(252, 211, 77);
+            text = RGB(255, 251, 235);
+        } else if (autoEnabled && autoStage == companion::AutoStage::Quiet) {
             fill = pressed ? RGB(2, 132, 199) : RGB(12, 74, 110);
             border = RGB(125, 211, 252);
             text = RGB(240, 249, 255);
-        } else if (quietEnabled) {
+        } else if (autoEnabled) {
             fill = pressed ? RGB(30, 64, 102) : RGB(22, 54, 82);
             border = AccentBlue;
             text = RGB(224, 242, 254);
@@ -571,6 +624,10 @@ void draw_button(const DRAWITEMSTRUCT* item) {
             border = RGB(56, 110, 148);
             text = TextPrimary;
         }
+    } else if (id == QuietDec || id == QuietInc || id == TurboDec || id == TurboInc) {
+        fill = pressed ? RGB(42, 58, 76) : RGB(28, 39, 52);
+        border = RGB(56, 74, 96);
+        text = TextPrimary;
     } else if (id == Boost) {
         fill = pressed ? RGB(42, 56, 74) : RGB(30, 41, 54);
         border = RGB(74, 96, 120);
@@ -671,7 +728,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & live telemetry \u00B7 Preview 0.4.4",
+                            : L"Manual cooling & 3-stage Auto \u00B7 Preview 0.5",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -704,9 +761,10 @@ void paint_window(HWND window) {
     RECT rCpu{s(24), rFan1.bottom + cardGap, s(24) + cardW, rFan1.bottom + cardGap + cardH};
     RECT rGpu{rCpu.right + cardGap, rFan1.bottom + cardGap, client.right - s(24), rFan1.bottom + cardGap + cardH};
 
-    const bool elevated = recovery.turboActive || (active && (activeAction == companion::ManualAction::TurboOn ||
-                                                              activeAction == companion::ManualAction::DustBoost));
-    const COLORREF fanBar = elevated ? AccentAmber : (quietEngaged ? AccentBlue : AccentTeal);
+    const bool elevated = recovery.turboActive || (active && !activeSilent &&
+                                                 (activeAction == companion::ManualAction::TurboOn ||
+                                                  activeAction == companion::ManualAction::DustBoost));
+    const COLORREF fanBar = elevated ? AccentAmber : (autoEnabled && autoStage == companion::AutoStage::Quiet ? AccentBlue : AccentTeal);
 
     auto rpmVal = [&](const std::optional<unsigned>& v) -> std::pair<std::wstring, COLORREF> {
         if (smokeTest) return {L"Simulated", TextMuted};
@@ -760,8 +818,8 @@ void paint_window(HWND window) {
         lastTelemetry.gpu ? companion::temp_bar_ratio(*lastTelemetry.gpu) : 0.0,
         lastTelemetry.gpu ? temp_color(*lastTelemetry.gpu) : BarTrack, gpuFoot);
 
-    // Controls Card
-    RECT ctrlCard{s(24), s(298), client.right - s(24), s(464)};
+    // Controls Card (expanded by 38px for inline threshold steppers)
+    RECT ctrlCard{s(24), s(298), client.right - s(24), s(502)};
     draw_round_rect(dc, ctrlCard, s(10), BgCard, BorderCard);
 
     SelectObject(dc, labelFont);
@@ -774,12 +832,34 @@ void paint_window(HWND window) {
     RECT ctrlHint{ctrlCard.left + s(240), ctrlCard.top + s(12), ctrlCard.right - s(16), ctrlCard.top + s(28)};
     DrawTextW(dc, L"Turbo auto-restores OFF on Exit/Sleep", -1, &ctrlHint, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
 
+    // Inline Auto threshold labels (y=386..414)
+    SelectObject(dc, subFont);
+    SetTextColor(dc, TextSecondary);
+    RECT qLbl{s(40), s(388), s(142), s(412)};
+    DrawTextW(dc, L"Quiet below:", -1, &qLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, buttonFont);
+    SetTextColor(dc, AccentBlue);
+    const std::wstring qValStr = std::to_wstring(autoPolicy.thresholds.quietEnterC) + L" \u00B0C";
+    RECT qVal{s(178), s(388), s(232), s(412)};
+    DrawTextW(dc, qValStr.c_str(), -1, &qVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(dc, subFont);
+    SetTextColor(dc, TextSecondary);
+    RECT tLbl{s(344), s(388), s(464), s(412)};
+    DrawTextW(dc, L"Auto-Turbo at:", -1, &tLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, buttonFont);
+    SetTextColor(dc, AccentAmber);
+    const std::wstring tValStr = std::to_wstring(autoPolicy.thresholds.turboEnterC) + L" \u00B0C";
+    RECT tVal{s(504), s(388), s(558), s(412)};
+    DrawTextW(dc, tValStr.c_str(), -1, &tVal, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
     // Status strip inside Controls Card
-    RECT statusBox{ctrlCard.left + s(16), ctrlCard.top + s(88), ctrlCard.right - s(16), ctrlCard.bottom - s(14)};
+    RECT statusBox{ctrlCard.left + s(16), ctrlCard.top + s(126), ctrlCard.right - s(16), ctrlCard.bottom - s(14)};
     draw_round_rect(dc, statusBox, s(8), BgInput, BorderCard);
+    const bool showAmber = recovery.turboActive || (active && !activeSilent);
     const COLORREF accent = recovery.needs_recovery() ? AccentRed
-                          : (recovery.turboActive || active ? AccentAmber
-                          : (quietEngaged ? AccentBlue : AccentTeal));
+                          : (showAmber ? AccentAmber
+                          : (autoEnabled && autoStage == companion::AutoStage::Quiet ? AccentBlue : AccentTeal));
     RECT accentBar{statusBox.left + s(1), statusBox.top + s(6), statusBox.left + s(5), statusBox.bottom - s(6)};
     draw_round_rect(dc, accentBar, s(3), accent, accent);
 
@@ -789,7 +869,7 @@ void paint_window(HWND window) {
     DrawTextW(dc, lastStatus.c_str(), -1, &statusText, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
     // Session History Card
-    RECT histCard{s(24), s(476), client.right - s(24), s(634)};
+    RECT histCard{s(24), s(514), client.right - s(24), s(662)};
     draw_round_rect(dc, histCard, s(10), BgCard, BorderCard);
 
     SelectObject(dc, labelFont);
@@ -825,6 +905,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         detectedModel = registry_text(L"SystemProductName");
         detectedBios = registry_text(L"BIOSVersion");
         eligible = stopEvent && (smokeTest || companion::manual_target(detectedModel, detectedBios));
+        load_settings();
 
         auto s = [window](int value) { return dpi_scale(window, value); };
         auto mkFont = [&](int px, int weight, const wchar_t* face = L"Segoe UI") {
@@ -849,25 +930,31 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         // 5 controls inside Controls Card (x=40..640, total 600px)
         normalButton = mkButton(L"Normal", 40, 336, 108, 38, Normal);
         turboButton = mkButton(L"Turbo: OFF", 158, 336, 126, 38, Turbo);
-        quietButton = mkButton(L"Quiet <50\u00B0C", 294, 336, 124, 38, Quiet);
+        quietButton = mkButton(L"Auto mode", 294, 336, 124, 38, Quiet);
         boostButton = mkButton(L"Boost (3s)", 428, 336, 112, 38, Boost);
         stopButton = mkButton(L"Stop", 550, 336, 90, 38, Stop);
 
-        // History box inside History Card (x=40..640, y=510..622)
+        // Threshold stepper buttons inside Controls Card (y=386)
+        quietDecBtn = mkButton(L"-", 146, 386, 28, 26, QuietDec);
+        quietIncBtn = mkButton(L"+", 236, 386, 28, 26, QuietInc);
+        turboDecBtn = mkButton(L"-", 472, 386, 28, 26, TurboDec);
+        turboIncBtn = mkButton(L"+", 562, 386, 28, 26, TurboInc);
+
+        // History box inside History Card (x=40..640, y=548..650)
         historyWindow = CreateWindowW(L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-            s(40), s(510), s(600), s(112), window,
+            s(40), s(548), s(600), s(102), window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(HistoryEdit)), nullptr, nullptr);
         SendMessageW(historyWindow, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont), TRUE);
         SendMessageW(historyWindow, EM_SETLIMITTEXT, 32768, 0);
         SetWindowTheme(historyWindow, L"DarkMode_Explorer", nullptr);
 
-        // Footer buttons (y=646)
-        hideButton = mkButton(L"Hide to tray", 24, 646, 114, 34, Hide);
-        copyButton = mkButton(L"Copy history", 148, 646, 114, 34, CopyHistory);
-        resetButton = mkButton(L"Reset Min/Max", 272, 646, 126, 34, ResetStats);
-        refreshButton = mkButton(L"Refresh", 408, 646, 96, 34, RefreshTelemetry);
-        exitButton = mkButton(L"Exit", 560, 646, 96, 34, Exit);
+        // Footer buttons (y=674)
+        hideButton = mkButton(L"Hide to tray", 24, 674, 114, 34, Hide);
+        copyButton = mkButton(L"Copy history", 148, 674, 114, 34, CopyHistory);
+        resetButton = mkButton(L"Reset Min/Max", 272, 674, 126, 34, ResetStats);
+        refreshButton = mkButton(L"Refresh", 408, 674, 96, 34, RefreshTelemetry);
+        exitButton = mkButton(L"Exit", 560, 674, 96, 34, Exit);
 
         status(eligible ? L"Ready. No fan commands sent on launch.\r\nModel 80NV / BIOS CDCN54WW verified; live RPM & sensors active."
                         : L"Controls disabled. This build is restricted to model 80NV / BIOS CDCN54WW.");
@@ -912,16 +999,35 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             InvalidateRect(window, nullptr, FALSE);
         }
         else if (LOWORD(wparam) == RefreshTelemetry) request_telemetry_refresh();
+        else if (LOWORD(wparam) == QuietDec || LOWORD(wparam) == QuietInc ||
+                 LOWORD(wparam) == TurboDec || LOWORD(wparam) == TurboInc) {
+            if (LOWORD(wparam) == QuietDec) autoPolicy.thresholds.quietEnterC -= 1;
+            else if (LOWORD(wparam) == QuietInc) autoPolicy.thresholds.quietEnterC += 1;
+            else if (LOWORD(wparam) == TurboDec) autoPolicy.thresholds.turboEnterC -= 1;
+            else if (LOWORD(wparam) == TurboInc) autoPolicy.thresholds.turboEnterC += 1;
+            autoPolicy.thresholds.clamp();
+            save_settings();
+            InvalidateRect(window, nullptr, FALSE);
+            evaluate_auto_policy();
+        }
         else if (LOWORD(wparam) == Normal) {
-            quietEnabled = false;
-            quietEngaged = false;
+            autoEnabled = false;
+            autoStage = companion::AutoStage::FirmwareAuto;
             sync_telemetry_timer();
             start_action(recovery.turboActive ? companion::ManualAction::TurboOff
                                               : companion::ManualAction::Normal);
         }
-        else if (LOWORD(wparam) == Boost) start_action(companion::ManualAction::DustBoost);
-        else if (LOWORD(wparam) == Quiet) toggle_quiet();
+        else if (LOWORD(wparam) == Boost) {
+            autoEnabled = false;
+            autoStage = companion::AutoStage::FirmwareAuto;
+            sync_telemetry_timer();
+            start_action(companion::ManualAction::DustBoost);
+        }
+        else if (LOWORD(wparam) == Quiet) toggle_auto();
         else if (LOWORD(wparam) == Turbo) {
+            autoEnabled = false;
+            autoStage = companion::AutoStage::FirmwareAuto;
+            sync_telemetry_timer();
             start_action(recovery.can_turbo_off(eligible, active) ? companion::ManualAction::TurboOff
                                                                   : companion::ManualAction::TurboOn);
         }
@@ -942,13 +1048,14 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             if (lastTelemetry.gpu) stats.gpu.record(*lastTelemetry.gpu);
             update_tip();
             InvalidateRect(window, nullptr, FALSE);
-            evaluate_quiet_policy();
+            evaluate_auto_policy();
         }
         return 0;
     }
     case Completed: {
         std::unique_ptr<Request> request(reinterpret_cast<Request*>(lparam));
         active = false;
+        activeSilent = false;
         KillTimer(window, PendingTimer);
         const auto action = request->action;
         const auto& result = request->outcome;
@@ -959,16 +1066,23 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         if (finalError == 0) {
             if (!request->silent) {
                 if (action == companion::ManualAction::TurboOn) {
-                    status(L"Turbo ON (SetFanCooling = 1). Click Turbo: ON to turn off, or Exit to auto-restore.");
+                    status(autoEnabled && autoStage == companion::AutoStage::Turbo
+                        ? L"Auto-Turbo ON (SetFanCooling = 1). Releases automatically at " +
+                          std::to_wstring(autoPolicy.thresholds.turbo_exit_c()) + L" \u00B0C."
+                        : L"Turbo ON (SetFanCooling = 1). Click Turbo: ON to turn off, or Exit to auto-restore.");
                 } else if (action == companion::ManualAction::TurboOff) {
-                    status(L"Turbo OFF (SetFanCooling = 0). Returned to firmware cooling.");
+                    status(autoEnabled
+                        ? L"Auto-Turbo OFF. Returned to firmware cooling."
+                        : L"Turbo OFF (SetFanCooling = 0). Returned to firmware cooling.");
                 } else if (action == companion::ManualAction::DustBoost) {
                     status(result.requestedError == 0
                         ? L"Driver accepted Boost and subsequent Normal."
                         : L"Boost failed (" + error_text(result.requestedError) + L"). Subsequent Normal was accepted.");
                 } else {
-                    status(quietEngaged
-                        ? L"Quiet active (<50 \u00B0C): holding Normal settle. Releases automatically at 55 \u00B0C."
+                    status(autoEnabled && autoStage == companion::AutoStage::Quiet
+                        ? L"Auto-Quiet active (<" + std::to_wstring(autoPolicy.thresholds.quietEnterC) +
+                          L" \u00B0C): holding Normal settle. Releases at " +
+                          std::to_wstring(autoPolicy.thresholds.quiet_exit_c()) + L" \u00B0C."
                         : L"Driver accepted Normal cooling.");
                 }
             }
@@ -998,8 +1112,8 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         if (trayAvailable) { hide_window(); return 0; }
         [[fallthrough]];
     case RequestExit:
-        quietEnabled = false;
-        quietEngaged = false;
+        autoEnabled = false;
+        autoStage = companion::AutoStage::FirmwareAuto;
         if (active) {
             closeAfter = true;
             SetEvent(stopEvent);
@@ -1151,8 +1265,8 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     case WM_POWERBROADCAST:
         if (wparam == PBT_APMSUSPEND) {
-            quietEnabled = false;
-            quietEngaged = false;
+            autoEnabled = false;
+            autoStage = companion::AutoStage::FirmwareAuto;
             if (active) SetEvent(stopEvent);
             else if (recovery.turboActive) start_action(companion::ManualAction::TurboOff);
         }
@@ -1230,7 +1344,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     const int dpi = static_cast<int>(GetDpiForSystem());
-    RECT desired{0, 0, MulDiv(680, dpi, 96), MulDiv(696, dpi, 96)};
+    RECT desired{0, 0, MulDiv(680, dpi, 96), MulDiv(724, dpi, 96)};
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRectEx(&desired, style, FALSE, 0);
     HWND window = CreateWindowW(type.lpszClassName, L"Lenovo Fan Companion", style,
