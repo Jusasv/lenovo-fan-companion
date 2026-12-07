@@ -4,7 +4,7 @@ A lightweight, native Windows C++17 tray app for cooling control and live teleme
 
 ## Download and run
 
-Download **`LenovoFanCompanion-0.5.1-windows-x64.zip`** from [v0.5.1](https://github.com/Jusasv/lenovo-fan-companion/releases/tag/v0.5.1), extract it, and open `LenovoFanManual.exe`. Administrator approval is required to access the existing Lenovo ACPI driver and GameZone WMI provider. Opening the app sends no fan commands.
+Download **`LenovoFanCompanion-0.5.2-windows-x64.zip`** from [v0.5.2](https://github.com/Jusasv/lenovo-fan-companion/releases/tag/v0.5.2), extract it, and open `LenovoFanManual.exe`. Administrator approval is required to access the existing Lenovo ACPI driver and GameZone WMI provider. Opening the app sends no fan commands.
 
 - **Live telemetry & Min/Max:** Fan 1 & Fan 2 firmware RPM (GameZone WMI), live temperature (LibreHardwareMonitor WMI or self-contained Y700 `ACPI TZ00` via native PDH), and Optimus-safe GPU status (`Asleep (--)` when the dGPU is in D3, never waking it).
 - **Normal:** sends one EnergyDrv Normal request (or turns Turbo off if active).

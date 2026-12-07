@@ -137,6 +137,22 @@ int main() {
     check(autoPol.evaluate(true, AutoStage::Turbo, 76.0, std::nullopt) == AutoDecision::Hold);
     check(autoPol.evaluate(true, AutoStage::Turbo, 74.0, std::nullopt) == AutoDecision::ReleaseTurboCool);
 
+    // AutoPowerState suspend/resume transitions.
+    AutoPowerState power;
+    check(!power.on_suspend() && !power.suspended);
+    power.enabled = true;
+    power.stage = AutoStage::Quiet;
+    check(power.on_suspend() && !power.enabled && power.suspended && power.stage == AutoStage::FirmwareAuto);
+    check(!power.on_resume_ready(true, true, false)); // Recovery blocks resume and clears suspended.
+    check(!power.enabled && !power.suspended);
+    power.enabled = true;
+    power.stage = AutoStage::Turbo;
+    check(power.on_suspend() && power.suspended);
+    check(power.on_resume_ready(true, false, false) && power.enabled && !power.suspended && power.stage == AutoStage::FirmwareAuto);
+    power.on_suspend();
+    power.set_manual_override();
+    check(!power.suspended && !power.on_resume_ready(true, false, false));
+
     SessionHistory history;
     check(history.entries().empty());
     for (int index = 0; index < 55; ++index) history.add(std::to_wstring(index));

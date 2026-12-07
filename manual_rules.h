@@ -219,6 +219,35 @@ struct AutoPolicy {
     }
 };
 
+struct AutoPowerState {
+    bool enabled = false;
+    bool suspended = false;
+    AutoStage stage = AutoStage::FirmwareAuto;
+
+    void set_manual_override() {
+        enabled = false;
+        suspended = false;
+        stage = AutoStage::FirmwareAuto;
+    }
+
+    bool on_suspend() {
+        const bool wasEnabled = enabled;
+        if (enabled) suspended = true;
+        enabled = false;
+        stage = AutoStage::FirmwareAuto;
+        return wasEnabled;
+    }
+
+    bool on_resume_ready(bool eligible, bool needsRecovery, bool turboActive) {
+        if (!suspended) return false;
+        suspended = false;
+        if (!eligible || needsRecovery || turboActive) return false;
+        enabled = true;
+        stage = AutoStage::FirmwareAuto;
+        return true;
+    }
+};
+
 class SessionHistory {
     std::deque<std::wstring> records;
 public:

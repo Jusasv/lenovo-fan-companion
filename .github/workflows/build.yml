@@ -75,7 +75,7 @@ jobs:
 
 
   publish-preview:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release-0.5.1]')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release-0.5.2]')
     needs: [windows, portable-tests]
     runs-on: windows-latest
     permissions:
@@ -84,7 +84,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: v0.5.1
+      RELEASE_TAG: v0.5.2
     steps:
       - uses: actions/checkout@v7
       - name: Download the validated build artifacts
@@ -101,12 +101,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path distribution | Out-Null
-          Compress-Archive -Path release/tray/* -DestinationPath distribution/LenovoFanCompanion-0.5.1-windows-x64.zip
-          Compress-Archive -Path release/diagnostics/* -DestinationPath distribution/LenovoFanCompanion-diagnostics-0.5.1-windows-x64.zip
+          Compress-Archive -Path release/tray/* -DestinationPath distribution/LenovoFanCompanion-0.5.2-windows-x64.zip
+          Compress-Archive -Path release/diagnostics/* -DestinationPath distribution/LenovoFanCompanion-diagnostics-0.5.2-windows-x64.zip
           $checksums = Get-ChildItem distribution/*.zip | Sort-Object Name | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name }
           $checksums | Set-Content distribution/SHA256SUMS.txt -Encoding ascii
       - name: Publish the requested release
         shell: pwsh
         run: |
-          gh release create $env:RELEASE_TAG distribution/LenovoFanCompanion-0.5.1-windows-x64.zip distribution/LenovoFanCompanion-diagnostics-0.5.1-windows-x64.zip distribution/SHA256SUMS.txt --target $env:GITHUB_SHA --title 'v0.5.1 - Embedded App Icon, Dark UI, Live Telemetry & 3-Stage Auto' --notes-file RELEASE_NOTES.md
+          gh release create $env:RELEASE_TAG distribution/LenovoFanCompanion-0.5.2-windows-x64.zip distribution/LenovoFanCompanion-diagnostics-0.5.2-windows-x64.zip distribution/SHA256SUMS.txt --target $env:GITHUB_SHA --title 'v0.5.2 - Auto-Resume After Sleep, Embedded Icon & 3-Stage Auto' --notes-file RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { throw 'Release publishing failed' }
