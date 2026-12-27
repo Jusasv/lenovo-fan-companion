@@ -153,6 +153,24 @@ int main() {
     power.set_manual_override();
     check(!power.suspended && !power.on_resume_ready(true, false, false));
 
+    // Auto OFF is always visible, and a manual override reports whether it ended Auto.
+    AutoPowerState shown;
+    const auto label = [&shown] { return std::wstring(auto_button_label(shown)); };
+    const auto tag = [&shown](bool turbo) { return std::wstring(tray_mode_tag(shown, turbo)); };
+    check(label() == L"Auto: OFF" && tag(false) == L" [AUTO OFF]" && tag(true) == L" [TURBO, AUTO OFF]");
+    check(!shown.set_manual_override()); // Already off: nothing to announce.
+    shown.enabled = true;
+    check(label() == L"Auto: ON" && tag(false) == L" [AUTO]");
+    shown.stage = AutoStage::Quiet;
+    check(label() == L"Auto: QUIET" && tag(false) == L" [AUTO-QUIET]");
+    shown.stage = AutoStage::Turbo;
+    check(label() == L"Auto: TURBO" && tag(true) == L" [AUTO-TURBO]");
+    check(shown.set_manual_override() && label() == L"Auto: OFF");
+    shown.enabled = true;
+    shown.on_suspend();
+    check(label() == L"Auto: PAUSED" && tag(false) == L" [RESUMING]" && tag(true) == L" [TURBO]");
+    check(shown.set_manual_override() && label() == L"Auto: OFF"); // Cancels a pending resume.
+
     SessionHistory history;
     check(history.entries().empty());
     for (int index = 0; index < 55; ++index) history.add(std::to_wstring(index));

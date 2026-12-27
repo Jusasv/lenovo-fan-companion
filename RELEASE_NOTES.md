@@ -1,14 +1,21 @@
-# v0.5.2 — Auto-Resume After Sleep, Embedded Icon & 3-Stage Auto
+# v0.5.3 — Visible Auto OFF Status
 
 A lightweight, self-contained native Windows x64 tray companion for the **Lenovo IdeaPad Y700-15ISK (`80NV` / BIOS `CDCN54WW`)**, tested on Windows 11 25H2 with Lenovo ACPI driver `15.10.28.170`. Controls remain safely restricted to `80NV / CDCN54WW`.
 
 ## Downloads
 
-- **`LenovoFanCompanion-0.5.2-windows-x64.zip`** — tray & cooling app (`LenovoFanManual.exe`).
-- **`LenovoFanCompanion-diagnostics-0.5.2-windows-x64.zip`** — read-only hardware/sensor scanner (`LenovoFanCompanion.exe`).
+- **`LenovoFanCompanion-0.5.3-windows-x64.zip`** — tray & cooling app (`LenovoFanManual.exe`).
+- **`LenovoFanCompanion-diagnostics-0.5.3-windows-x64.zip`** — read-only hardware/sensor scanner (`LenovoFanCompanion.exe`).
 - **`SHA256SUMS.txt`** — SHA-256 checksums for both archives (verifies file integrity; binaries are unsigned).
 
 Requires the existing Lenovo ACPI virtual power driver (`EnergyDrv`) and administrator approval. No Electron, .NET, WebView2, background monitor apps, or bundled kernel drivers are required.
+
+## New in 0.5.3
+
+- **Auto OFF is always visible** — the button reads **Auto: OFF** (or **Auto: PAUSED** during sleep), the tray tooltip shows `[AUTO OFF]`, and the tray menu states whether Auto is on or off.
+- **The app says when a click ended Auto** — Normal, Turbo and Boost have always turned Auto off, including its automatic Turbo. The status box now says so and how to turn Auto back on, and the session history names the button.
+- **Failed resume is recorded** — if Auto cannot resume after sleep, the session history says it is off.
+- Fan commands, temperature thresholds and Auto rules are unchanged from 0.5.2.
 
 ## Highlights
 

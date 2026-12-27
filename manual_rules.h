@@ -224,10 +224,13 @@ struct AutoPowerState {
     bool suspended = false;
     AutoStage stage = AutoStage::FirmwareAuto;
 
-    void set_manual_override() {
+    // Returns true when this ended Auto (running, or paused and due to resume).
+    bool set_manual_override() {
+        const bool endedAuto = enabled || suspended;
         enabled = false;
         suspended = false;
         stage = AutoStage::FirmwareAuto;
+        return endedAuto;
     }
 
     bool on_suspend() {
@@ -247,6 +250,23 @@ struct AutoPowerState {
         return true;
     }
 };
+
+inline const wchar_t* auto_button_label(const AutoPowerState& state) {
+    if (state.suspended) return L"Auto: PAUSED";
+    if (!state.enabled) return L"Auto: OFF";
+    if (state.stage == AutoStage::Quiet) return L"Auto: QUIET";
+    if (state.stage == AutoStage::Turbo) return L"Auto: TURBO";
+    return L"Auto: ON";
+}
+
+inline const wchar_t* tray_mode_tag(const AutoPowerState& state, bool turboActive) {
+    if (state.enabled && state.stage == AutoStage::Turbo) return L" [AUTO-TURBO]";
+    if (turboActive) return state.enabled || state.suspended ? L" [TURBO]" : L" [TURBO, AUTO OFF]";
+    if (state.enabled && state.stage == AutoStage::Quiet) return L" [AUTO-QUIET]";
+    if (state.enabled) return L" [AUTO]";
+    if (state.suspended) return L" [RESUMING]";
+    return L" [AUTO OFF]";
+}
 
 class SessionHistory {
     std::deque<std::wstring> records;

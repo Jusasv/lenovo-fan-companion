@@ -11,6 +11,7 @@ Extract the archive, then open `LenovoFanManual.exe`. Windows requests administr
   - **Auto-Turbo** (`≥ Auto-Turbo at`, default `80 °C`, releases at `-6 °C`): enables `SetFanCooling(1)` under heavy load and turns it off automatically once cooled.
   - If temperature readings become unavailable, Auto immediately falls back to firmware Auto (and turns Turbo off if active).
   - Across system sleep, Auto pauses cleanly (turning Turbo off if active) and automatically resumes 3 seconds after wake once drivers and sensors settle.
+  - Clicking **Normal**, **Turbo** or **Boost** turns Auto off, including its automatic Turbo. The app says so in the status box and session history, the button reads **Auto: OFF**, and the tray tooltip shows `[AUTO OFF]`. Click **Auto: OFF** to turn it back on (turn Turbo off first).
 - **Boost (3s)** sends one EnergyDrv dust-removal request and attempts Normal after three seconds. **Stop** ends the wait early.
 - **Close** and **Hide to tray** keep the app running in the notification area. Click its fan icon to reopen the window; right-click for controls and **Exit**. Windows may initially put the icon under the taskbar's hidden-icons arrow.
 - **Exit** stops an active test and waits for restoration (`Turbo Off` or `Normal`) before quitting. If restoration fails, the window opens and stays available for retry. A stuck call, forced termination, sleep or power loss can prevent restoration; see MANUAL_TEST.md.

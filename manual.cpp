@@ -57,6 +57,7 @@ HWND quietDecBtn{}, quietIncBtn{}, turboDecBtn{}, turboIncBtn{};
 HANDLE stopEvent{};
 bool active = false, activeSilent = false, closeAfter = false, eligible = false;
 companion::AutoPowerState autoState;
+bool autoEndedByClick = false; // Shown again when the click's own command finishes.
 companion::ManualAction activeAction = companion::ManualAction::Normal;
 companion::ManualRecovery recovery;
 companion::AutoPolicy autoPolicy;
@@ -142,9 +143,15 @@ std::wstring error_text(unsigned error) {
     return text.empty() ? L"Windows did not accept the command." : text;
 }
 
+std::wstring button_text(HWND button) {
+    wchar_t text[128]{};
+    GetWindowTextW(button, text, 128);
+    return text;
+}
+
 void copy_history() {
     if (!OpenClipboard(mainWindow)) { record(L"Clipboard busy. Try Copy history again."); return; }
-    const auto text = L"Lenovo Fan Companion 0.4 | Session history (local time)\r\nDriver/WMI acceptance is not measured fan speed.\r\n" + history_text();
+    const auto text = L"Lenovo Fan Companion 0.5.3 | Session history (local time)\r\nDriver/WMI acceptance is not measured fan speed.\r\n" + history_text();
     HGLOBAL storage = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
     bool copied = false;
     if (storage) {
@@ -226,11 +233,7 @@ void save_settings() {
 
 void update_tip() {
     std::wstring tip = L"Lenovo Fan Companion";
-    if (autoState.enabled && autoState.stage == companion::AutoStage::Turbo) tip += L" [AUTO-TURBO]";
-    else if (recovery.turboActive) tip += L" [TURBO]";
-    else if (autoState.enabled && autoState.stage == companion::AutoStage::Quiet) tip += L" [AUTO-QUIET]";
-    else if (autoState.enabled) tip += L" [AUTO]";
-    else if (autoState.suspended) tip += L" [RESUMING]";
+    tip += companion::tray_mode_tag(autoState, recovery.turboActive);
     if (lastTelemetry.fan1 && lastTelemetry.fan2) {
         tip += L" | " + std::to_wstring(*lastTelemetry.fan1) + L"/" + std::to_wstring(*lastTelemetry.fan2) + L" RPM";
     }
@@ -333,7 +336,8 @@ void tray_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | normalFlags, Normal, L"Normal cooling");
     AppendMenuW(menu, MF_STRING | turboFlags | (recovery.turboActive ? MF_CHECKED : 0u), Turbo, turboLabel);
-    AppendMenuW(menu, MF_STRING | quietFlags | (autoState.enabled ? MF_CHECKED : 0u), Quiet, L"Auto mode (Quiet / Turbo)");
+    AppendMenuW(menu, MF_STRING | quietFlags | (autoState.enabled ? MF_CHECKED : 0u), Quiet,
+        autoState.enabled ? L"Auto mode: ON (turn off)" : L"Auto mode: OFF (turn on)");
     AppendMenuW(menu, MF_STRING | boostFlags, Boost, L"Boost test (3 sec)");
     AppendMenuW(menu, MF_STRING | (active ? MF_ENABLED : MF_GRAYED), Stop, L"Stop test / restore");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -439,10 +443,7 @@ void buttons() {
     SetWindowTextW(turboButton, turboText);
     EnableWindow(turboButton, turboOffAvail || recovery.can_turbo(eligible, active));
 
-    const wchar_t* autoText = !autoState.enabled ? L"Auto mode"
-                            : (autoState.stage == companion::AutoStage::Quiet ? L"Auto: QUIET"
-                            : (autoState.stage == companion::AutoStage::Turbo ? L"Auto: TURBO" : L"Auto: ON"));
-    SetWindowTextW(quietButton, autoText);
+    SetWindowTextW(quietButton, companion::auto_button_label(autoState));
     EnableWindow(quietButton, eligible && !active && !recovery.needs_recovery() && (autoState.enabled || !recovery.turboActive));
 
     EnableWindow(boostButton, recovery.can_boost(eligible, active));
@@ -531,12 +532,25 @@ void evaluate_auto_policy() {
     }
 }
 
+// Manual cooling clicks end Auto. Say so now, and again once the click's command finishes.
+void end_auto_for_click(const wchar_t* clicked) {
+    KillTimer(mainWindow, ResumeTimer);
+    if (autoState.set_manual_override()) {
+        autoEndedByClick = true;
+        record(std::wstring(L"Auto turned OFF by clicking ") + clicked + L".");
+        status(std::wstring(L"Auto turned OFF by clicking ") + clicked + L".");
+        buttons();
+    }
+    sync_telemetry_timer();
+}
+
 void toggle_auto() {
     if (!eligible || active || recovery.needs_recovery()) return;
     if (!autoState.enabled && recovery.turboActive) return;
     if (mainWindow) KillTimer(mainWindow, ResumeTimer);
     autoState.suspended = false;
     autoState.enabled = !autoState.enabled;
+    autoEndedByClick = false;
     if (!autoState.enabled) {
         const bool wasTurbo = (autoState.stage == companion::AutoStage::Turbo) || recovery.turboActive;
         autoState.stage = companion::AutoStage::FirmwareAuto;
@@ -730,7 +744,7 @@ void paint_window(HWND window) {
     SetTextColor(dc, TextSecondary);
     RECT subRect{s(24), s(48), s(470), s(68)};
     DrawTextW(dc, smokeTest ? L"TEST MODE \u00B7 Hardware access disabled"
-                            : L"Manual cooling & 3-stage Auto \u00B7 v0.5.2",
+                            : L"Manual cooling & 3-stage Auto \u00B7 v0.5.3",
               -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     // Target badge pill (top right)
@@ -932,7 +946,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         // 5 controls inside Controls Card (x=40..640, total 600px)
         normalButton = mkButton(L"Normal", 40, 336, 108, 38, Normal);
         turboButton = mkButton(L"Turbo: OFF", 158, 336, 126, 38, Turbo);
-        quietButton = mkButton(L"Auto mode", 294, 336, 124, 38, Quiet);
+        quietButton = mkButton(L"Auto: OFF", 294, 336, 124, 38, Quiet);
         boostButton = mkButton(L"Boost (3s)", 428, 336, 112, 38, Boost);
         stopButton = mkButton(L"Stop", 550, 336, 90, 38, Stop);
 
@@ -1013,23 +1027,17 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             evaluate_auto_policy();
         }
         else if (LOWORD(wparam) == Normal) {
-            KillTimer(window, ResumeTimer);
-            autoState.set_manual_override();
-            sync_telemetry_timer();
+            end_auto_for_click(L"Normal");
             start_action(recovery.turboActive ? companion::ManualAction::TurboOff
                                               : companion::ManualAction::Normal);
         }
         else if (LOWORD(wparam) == Boost) {
-            KillTimer(window, ResumeTimer);
-            autoState.set_manual_override();
-            sync_telemetry_timer();
+            end_auto_for_click(L"Boost");
             start_action(companion::ManualAction::DustBoost);
         }
         else if (LOWORD(wparam) == Quiet) toggle_auto();
         else if (LOWORD(wparam) == Turbo) {
-            KillTimer(window, ResumeTimer);
-            autoState.set_manual_override();
-            sync_telemetry_timer();
+            end_auto_for_click(L"Turbo");
             start_action(recovery.can_turbo_off(eligible, active) ? companion::ManualAction::TurboOff
                                                                   : companion::ManualAction::TurboOn);
         }
@@ -1087,6 +1095,10 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
                           std::to_wstring(autoPolicy.thresholds.quiet_exit_c()) + L" \u00B0C."
                         : L"Driver accepted Normal cooling.");
                 }
+                if (autoEndedByClick)
+                    status(lastStatus + (recovery.turboActive
+                        ? L"\r\nYour click turned Auto OFF. Turn Turbo off before turning Auto back on."
+                        : L"\r\nYour click turned Auto OFF. Click Auto: OFF to turn it back on."));
             }
         } else {
             const bool turboFail = action == companion::ManualAction::TurboOn ||
@@ -1100,6 +1112,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             closeAfter = false;
             show_window();
         }
+        if (!request->silent) autoEndedByClick = false;
         buttons();
         update_tip();
         if (!request->silent && should_poll_telemetry()) request_telemetry_refresh();
@@ -1172,12 +1185,17 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case WM_TIMER:
         if (wparam == ResumeTimer) {
             KillTimer(window, ResumeTimer);
+            const bool wasPaused = autoState.suspended;
             if (autoState.on_resume_ready(eligible, recovery.needs_recovery(), recovery.turboActive)) {
                 record(L"System woke up: Auto mode resumed.");
                 status(L"Auto mode resumed after wake. Revalidating sensors\u2026");
                 buttons();
                 update_tip();
                 sync_telemetry_timer();
+            } else if (wasPaused) {
+                record(L"System woke up: Auto could not resume and is OFF.");
+                buttons();
+                update_tip();
             }
             return 0;
         }
@@ -1253,11 +1271,26 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
                 start_action(companion::ManualAction::TurboOff);
                 return 0;
             }
+            if (recoverySmokePhase == 5) {
+                const bool restored = !recovery.needs_recovery() && !recovery.turboActive &&
+                                      IsWindowEnabled(boostButton) && IsWindowEnabled(turboButton) &&
+                                      commandAttempts.load() == 6 &&
+                                      history_text().find(L"SIMULATED Turbo Off accepted") != std::wstring::npos;
+                SendMessageW(window, WM_COMMAND, Quiet, 0);
+                const bool autoOn = button_text(quietButton) == L"Auto: ON" &&
+                                    std::wstring(tray.szTip).find(L"[AUTO]") != std::wstring::npos;
+                SendMessageW(window, WM_COMMAND, Normal, 0);
+                if (!restored || !autoOn || autoState.enabled || button_text(quietButton) != L"Auto: OFF" ||
+                    history_text().find(L"Auto turned OFF by clicking Normal.") == std::wstring::npos) {
+                    KillTimer(window, SmokeTimer); DestroyWindow(window); PostQuitMessage(1); return 0;
+                }
+                recoverySmokePhase = 6;
+                return 0;
+            }
             KillTimer(window, SmokeTimer);
-            const bool passed = !recovery.needs_recovery() && !recovery.turboActive &&
-                                IsWindowEnabled(boostButton) && IsWindowEnabled(turboButton) &&
-                                commandAttempts.load() == 6 &&
-                                history_text().find(L"SIMULATED Turbo Off accepted") != std::wstring::npos;
+            const bool passed = commandAttempts.load() == 7 && button_text(quietButton) == L"Auto: OFF" &&
+                                lastStatus.find(L"Your click turned Auto OFF.") != std::wstring::npos &&
+                                std::wstring(tray.szTip).find(L"[AUTO OFF]") != std::wstring::npos;
             SendMessageW(window, WM_COMMAND, Exit, 0);
             PostQuitMessage(passed ? 0 : 1);
             return 0;
